@@ -216,10 +216,20 @@ def draft_packets(p, packs, directory, backend, model, registry=None):
             path = directory / f"H-{number:04d}.yaml"
         data = {"schema": 1, "id": path.stem, "claim": {"effects": []}, "target": {"symbol": symbol},
                 "closure": {"sha256": closure_digest(p, symbol, pack["closure_symbols"])}}
+        dischargeable_kinds = {
+            "callable_attribute", "dynamic_attr_call", "decorated_call",
+            "dynamic_import", "annotation_eval", "branch_on_binding",
+        }
         objections = []
         for _ in range(3):
-            prompt = json.dumps({"task": "Propose holes with site, kind and discharge.use from discharge_menu.",
-                                 "packet": pack, "objections": objections})
+            prompt = json.dumps({
+                "task": ("Return JSON {\"holes\": [...]} with discharges ONLY for holes whose kind is in "
+                         "discharge_menu (callable_attribute, dynamic_attr_call, decorated_call, "
+                         "dynamic_import, annotation_eval, branch_on_binding). Do NOT include entries "
+                         "for other, untyped_receiver, or external_symbol holes (they stay RESIDUAL)."),
+                "packet": pack,
+                "objections": objections,
+            })
             try:
                 proposal = backend(symbol, prompt)
                 if isinstance(proposal, str):
@@ -230,8 +240,10 @@ def draft_packets(p, packs, directory, backend, model, registry=None):
                 data["holes"] = []
                 continue
             cert = _verify(p, data, registry, getattr(registry, "db_stack_symbols", ()))
-            objections = cert.objections + [f"{r['site']} {r['reason']}" for r in cert.holes
-                                             if r["state"] == "RESIDUAL"]
+            objections = cert.objections + [
+                f"{r['site']} {r['reason']}" for r in cert.holes
+                if r["state"] == "RESIDUAL" and r.get("kind") in dischargeable_kinds
+            ]
             if not objections:
                 break
         cert = _verify(p, data, registry, getattr(registry, "db_stack_symbols", ()))

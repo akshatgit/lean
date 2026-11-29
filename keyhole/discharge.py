@@ -494,10 +494,32 @@ def run_refuters(purity, root_symbol, closure_symbols, *, db_stack_symbols=()):
             leaf = n.func.attr if isinstance(n.func, ast.Attribute) else name.rpartition(".")[2]
             if p._kernel_call(scope, n):
                 objections.add(f"R1 database kernel at {symbol}:{n.lineno}")
-            if n in body_calls:
+            if n in body_calls and not p.call_free(scope, n):
+                called_funcs = {id(c.func) for c in ast.walk(n) if isinstance(c, ast.Call)}
+                targets = p.dispatch_targets(scope, n) or []
+                in_closure = bool(targets) and all(
+                    ".".join(part for part in (m, cls, fn.name) if part) in closure_symbols
+                    for m, fn, cls in targets)
                 for rule, reason in p.irrelevance_objections(scope, n, symbol):
                     # Signature inspection has its own deterministic checker.
                     if rule == "R3" and ident == ("ext", "typing.get_type_hints"):
+                        continue
+                    # Calling another closure helper to compute an argument value (f(g()))
+                    # or passing a provably effect-free callable/lambda (sorted(..., key=len),
+                    # re.Pattern.sub(lambda m: ...)) is not an unverified callback.
+                    if rule == "R3" and not any(
+                        (isinstance(node, ast.Lambda) and not p.callable_ref_free(scope, node))
+                        or (isinstance(node, ast.Name) and (not in_closure or id(node) not in called_funcs)
+                            and (p.identity(scope, node) or (None,))[0] in ("func", "localfn")
+                            and not p.callable_ref_free(scope, node))
+                        for arg in [*n.args, *(kw.value for kw in n.keywords)]
+                        for node in ast.walk(arg)
+                    ) and not any(
+                        kw.arg in {"key", "default", "callback", "handler", "predicate", "func", "fn"}
+                        and not isinstance(kw.value, ast.Constant)
+                        and not p.callable_ref_free(scope, kw.value)
+                        for kw in n.keywords
+                    ):
                         continue
                     objections.add(f"{rule} {reason}")
             if _tripwire(p, scope, n):

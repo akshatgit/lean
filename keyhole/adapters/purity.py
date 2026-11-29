@@ -1756,7 +1756,7 @@ class Purity:
         if kind == "ext" and name == "uuid.uuid4":
             return True
         if kind == "builtin":
-            return name in BUILTIN_VALUE_TYPES
+            return name in BUILTIN_VALUE_TYPES or name in (FIRST_ORDER_BUILTINS - {"getattr", "iter", "next", "anext"})
         if kind == "func":
             module, node = self.toplevel_funcs[name]
             return self.function_free(module, node)
