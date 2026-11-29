@@ -116,6 +116,11 @@ def collect(repo, seeds, config_values=None):
         file = getattr(module, "__file__", None)
         if file and Path(file).resolve().is_relative_to(repo):
             modules.append(module)
+            if config_values is not None:
+                for name, value in vars(module).items():
+                    if (type(value) is bool and name.isupper() and not name.startswith("_")
+                            and not _SENSITIVE_FIELD.search(name)):
+                        config_values[f"{module.__name__}.{name}"] = str(value).lower()
     pending = [(m.__name__, vars(m), None) for m in modules]
     pending.extend(("entrypoint", x, None) for x in seeds)
     seen, rows, overrides = set(), [], {}

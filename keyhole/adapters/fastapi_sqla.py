@@ -798,6 +798,8 @@ class _AnalysisState:
     facts: list = field(default_factory=list)
     resource_facts: dict = field(default_factory=dict)
     config_pins: frozenset = frozenset()
+    config_aliases: dict = field(default_factory=dict)
+    truthy_principal_fields: frozenset = frozenset()
 
 
 def falls_only_by_return(fn) -> bool:
@@ -981,6 +983,8 @@ class _FunctionAnalyzer:
         self.db_vars = {"db", "session"}
         self.body_vars = set()
         self.var_types: dict[str, str] = {}
+        self.config_aliases = {}
+        self.truthy_principal_fields = frozenset()
         self.values: dict[str, air.Term] = {}
         self.rows = {}            # var -> {"model", "selector", "guards", "line", "assumed_from"}
         self.creates = {}         # var -> {"model", "fields", "line"}
@@ -1353,6 +1357,7 @@ class _FunctionAnalyzer:
         notes = []
         for name, (key, cls, binding, init) in keys.items():
             self._assume(*binding)
+            self._assume_declared(init.deps)
             chain = " -> ".join((*init.chain, init.locator))
             self._assume(f"binding-init:{key}",
                          f"startup snapshot observed {cls} already initialized under {key!r} "
@@ -1408,7 +1413,7 @@ class _FunctionAnalyzer:
         if name == self.principal:
             self.principal_rebound = True
         for table in (self.rows, self.creates, self.queries, self.query_results, self.values,
-                      self.var_types, self.run_models, self.origins):
+                      self.var_types, self.run_models, self.origins, self.config_aliases):
             table.pop(name, None)
         self.updated.discard(name)
         self.model_aliases.pop(name, None)
@@ -1638,6 +1643,7 @@ class _FunctionAnalyzer:
             dict(self.var_types), set(self.updated), dict(self.unresolved_values),
             dict(self.run_models), self.principal_rebound, self.global_assumed_from,
             dict(self.origins), list(self.facts), copy.deepcopy(self.resource_facts), self.config_pins,
+            dict(self.config_aliases), self.truthy_principal_fields,
         )
 
     def _restore(self, state: _AnalysisState):
@@ -1656,6 +1662,8 @@ class _FunctionAnalyzer:
         self.global_assumed_from = state.global_assumed_from
         self.origins = dict(state.origins)
         self.resource_facts = copy.deepcopy(state.resource_facts)
+        self.config_aliases = dict(state.config_aliases)
+        self.truthy_principal_fields = state.truthy_principal_fields
         self.config_pins = state.config_pins
         self.facts = list(state.facts)
 
@@ -1881,6 +1889,9 @@ class _FunctionAnalyzer:
                 merged.query_results[name] = item
 
         value_names = set.intersection(*(set(state.values) for state in states)) if states else set()
+        merged.config_aliases = {k: v for k, v in states[0].config_aliases.items()
+                                 if all(state.config_aliases.get(k) == v for state in states)}
+        merged.truthy_principal_fields = frozenset.intersection(*(s.truthy_principal_fields for s in states))
         merged.values = {
             name: copy.deepcopy(states[0].values[name])
             for name in value_names
@@ -2033,10 +2044,10 @@ class _FunctionAnalyzer:
     def _config_term(self, e):
         """`config:<SettingsClass>.<FIELD>` for a read of a declared field of a pydantic
         BaseSettings object that no code outside the class writes (provenance.ConfigIndex)."""
-        if self.index is None or not isinstance(e, ast.Attribute):
+        if self.index is None or not isinstance(e, (ast.Name, ast.Attribute)):
             return None
         cfg = self._config_index()
-        if not cfg or not cfg.settings:
+        if not cfg:
             return None
         ctx = self._pctx()
         request_names = self.ep.params.keys() - {ctx.self_name}
@@ -2122,7 +2133,7 @@ class _FunctionAnalyzer:
                 return prov.SECRET if [k for k, _ in ctx.bindings.get(name, ())] == ["param"] else None
             if name == self.principal and not self.principal_rebound:
                 return ("caller", frozenset(), True)
-            if name in self.values and air.is_config_term(self.values[name]):
+            if self._config_term(e) is not None or (name in self.values and air.is_config_term(self.values[name])):
                 return prov.CONFIG
             if (self.helper_mode and name in self.ep.params and not name.startswith(air.CONFIG_PREFIX)
                     and [k for k, _ in ctx.bindings.get(name, [])] == ["param"]):
@@ -2651,7 +2662,7 @@ class _FunctionAnalyzer:
                     # NOT field x of the row being selected.
                     return None
                 return _FieldTerm(e.attr, base)
-        if isinstance(e, ast.Attribute):
+        if isinstance(e, (ast.Name, ast.Attribute)):
             config = self._config_term(e)
             if config is not None:
                 return config
@@ -2733,6 +2744,12 @@ class _FunctionAnalyzer:
                 left, right = (self._comparison_operand(x, self._pctx()) for x in (left, right))
             a = self.term(left, query_model=query_model)
             b = self.term(right, query_model=query_model)
+            if query_model:
+                for operand, term, column in ((left, a, b), (right, b, a)):
+                    if term is None and column and isinstance(operand, ast.Name) and operand.id in self.config_aliases:
+                        bypass, _, other = self.config_aliases[operand.id]
+                        if other is not None:
+                            return air.or_(bypass, air.eq(column, other))
             if a is None or b is None:
                 raise _Unsupported("filter term")
             return True if query_model and a == b else air.eq(a, b)
@@ -2755,6 +2772,24 @@ class _FunctionAnalyzer:
         raise _Unsupported("filter clause")
 
     def _boolean_config_condition(self, e, truth):
+        if isinstance(e, ast.Name) and e.id in self.config_aliases:
+            positive, negative, other = self.config_aliases[e.id]
+            if other is None:
+                return positive if truth else negative
+            if truth:
+                return negative
+            if other["principal"] in self.truthy_principal_fields:
+                return positive
+        if (isinstance(e, ast.Compare) and len(e.ops) == 1 and isinstance(e.left, ast.Name)
+                and e.left.id in self.config_aliases and isinstance(e.ops[0], (ast.Is, ast.IsNot))
+                and isinstance(e.comparators[0], ast.Constant) and e.comparators[0].value is None):
+            positive, negative, other = self.config_aliases[e.left.id]
+            if other is not None:
+                if truth == isinstance(e.ops[0], ast.IsNot):
+                    return negative
+                if other["principal"] in self.truthy_principal_fields:
+                    return positive
+                return air.or_(positive, air.eq(other, air.const(None)))
         operand = e
         if isinstance(e, ast.Compare) and len(e.ops) == 1:
             operand, literal = e.left, e.comparators[0]
@@ -3411,6 +3446,19 @@ class _FunctionAnalyzer:
         only widens the modeled access; attaching it to the wrong row would let Lean
         prove an access that was never checked."""
         for part, polarity in self._conjuncts(test, truthy):
+            if polarity and isinstance(part, ast.Attribute):
+                term = self.term(part)
+                if term and "principal" in term:
+                    self.truthy_principal_fields |= {term["principal"]}
+            subject = part if polarity and isinstance(part, ast.Name) else None
+            if (isinstance(part, ast.Compare) and len(part.ops) == 1
+                    and isinstance(part.ops[0], ast.IsNot if polarity else ast.Is)
+                    and isinstance(part.comparators[0], ast.Constant) and part.comparators[0].value is None):
+                subject = part.left
+            if isinstance(subject, ast.Name) and subject.id in self.config_aliases:
+                other = self.config_aliases[subject.id][2]
+                if other is not None:
+                    self.values[subject.id] = other
             if self.principal_chain:
                 try:
                     flag = self._boolean_config_condition(part, polarity)
@@ -3761,6 +3809,7 @@ class _FunctionAnalyzer:
             self.var_types.pop(name, None)
             alias_model, alias_column = self.model_aliases.get(name), self.column_aliases.get(name)
             origins = self.run_models.get(value.id) if isinstance(value, ast.Name) else None
+            self.config_aliases.pop(name, None)
             prior_origin = self._origin(value)       # evaluated before the name is rebound
             if (self.principal_chain and isinstance(value, ast.Constant) and value.value is True):
                 matched = [o[1] for o in self.origins.values() if o and o[0] == "matched-row"]
@@ -3900,6 +3949,19 @@ class _FunctionAnalyzer:
                 return
             if self.index is not None and constructor in self.index.classes:
                 self.var_types[target.id] = constructor
+        if isinstance(value, (ast.BoolOp, ast.IfExp)):
+            nullable = isinstance(value, ast.IfExp)
+            test = value.test if nullable else value
+            positive = self._condition_pred(test, True)
+            if positive and not _field_rows(positive) and air.config_flags_in_pred(positive):
+                negative = self._condition_pred(test, False)
+                if negative is None or not _field_rows(negative):
+                    if not nullable:
+                        self.config_aliases[target.id] = (positive, negative, None)
+                    elif isinstance(value.body, ast.Constant) and value.body.value is None:
+                        other = self.term(value.orelse)
+                        if other and "principal" in other:
+                            self.config_aliases[target.id] = (positive, negative, other)
         value_term = self.term(value)
         if value_term is not None:
             self.values[target.id] = value_term
@@ -5334,6 +5396,7 @@ class _FunctionAnalyzer:
                 # Its factory registration, lazy creation and service initialization
                 # are startup effects and are deliberately not attributed to this
                 # request.  The `binding:` premise above keeps the verdict assumed.
+                self._assume_declared(init.deps)
                 chain = " -> ".join((*init.chain, init.locator))
                 self._assume(f"binding-init:{key}",
                              f"startup snapshot observed {classes[0]} already initialized under "
@@ -5358,9 +5421,9 @@ class _FunctionAnalyzer:
         if ref.node not in cache:
             cfg = self._config_index()
             ctx = self.index.purity.ctx_for(ref.module, ref.node, ref.owner_class)
-            nodes = list(ast.walk(ref.node)) if cfg.settings else []
+            nodes = list(ast.walk(ref.node)) if cfg.settings or cfg.module_flags else []
             cache[ref.node] = (any(isinstance(n, ast.Raise) for n in nodes)
-                               and any(isinstance(n, ast.Attribute) and cfg.field_name(ctx, n, ())
+                               and any(isinstance(n, (ast.Name, ast.Attribute)) and cfg.field_name(ctx, n, ())
                                        for n in nodes))
         return cache[ref.node]
 

@@ -102,7 +102,7 @@ def checked_when(index, when):
         cfg = index._config_index = ConfigIndex(index)
     for name, _ in when_atoms(when):
         cls, _, leaf = name.rpartition(".")
-        if not cfg.declared_field(cls, leaf) or not cfg.boolean(name):
+        if not (name in cfg.module_flags or cfg.declared_field(cls, leaf)) or not cfg.boolean(name):
             raise _Objection("G5: when-precondition may only reference verified server configuration flags")
     return cfg
 
@@ -128,9 +128,9 @@ class _Compiler:
     def term(self, e, *, comparison=False):
         if isinstance(e, ast.Constant) and type(e.value) in (str, int, bool, type(None)):
             return air.const(e.value)
-        if isinstance(e, ast.Name):
-            return self.terms.get(e.id)
-        if self.config is not None and isinstance(e, ast.Attribute):
+        if isinstance(e, ast.Name) and e.id in self.terms:
+            return self.terms[e.id]
+        if self.config is not None and isinstance(e, (ast.Name, ast.Attribute)):
             name = self.config.field_name(self.ctx, e, set(self.terms))
             if name and self.config.boolean(name):
                 return air.config(name)

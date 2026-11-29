@@ -25,6 +25,7 @@ class StartupInit:
     family: frozenset
     chain: tuple = ()
     pruned: tuple = ()    # branch decisions made under the premise (see Registry.decide)
+    deps: frozenset = frozenset()
     lookup_only: bool = True  # no additional expression can raise into an enclosing handler
 
 
@@ -641,14 +642,15 @@ class Registry:
         if init is None:
             return None
         ok, deps = self.purity._scoped(lambda: self._startup_wrapper(ctx, ref, inner, init.family, prefix))
-        if not ok or deps or ctx.type_deps:
+        if not ok:
             return None
         # A guarded forward may return only the stored instance, yet still
         # raise. Such a chain cannot by itself make an outer handler unreachable.
         lookup_only = (init.lookup_only and target not in self.guarded_forward
                        and not isinstance(ref.node.body[-1], ast.Try)
                        and self._nonthrowing_lookup(ctx, inner, ref.node.body[:-1]))
-        return replace(init, chain=(target, *init.chain), lookup_only=lookup_only)
+        return replace(init, chain=(target, *init.chain), lookup_only=lookup_only,
+                       deps=init.deps | deps | ctx.type_deps)
 
     def _startup_wrapper(self, ctx, ref, inner, family, prefix=None):
         """Whether `ref` only performs locator bookkeeping before forwarding `inner`.
@@ -737,7 +739,18 @@ class Registry:
             # Every operand is in the effect-free fragment, so evaluating all of them
             # changes nothing observable; an operand is read under "the earlier ones
             # did not short-circuit", which is when its value matters.
-            truths = [_truth(self._eval(ctx, v, env, depth)) for v in e.values]
+            local = dict(env)
+            truths = []
+            for value in e.values:
+                truths.append(_truth(self._eval(ctx, value, local, depth)))
+                # Subsequent conjuncts run only after the module-presence check.
+                if (isinstance(e.op, ast.And) and isinstance(value, ast.Compare)
+                        and isinstance(value.left, ast.Name) and len(value.ops) == 1
+                        and isinstance(value.ops[0], ast.IsNot) and isinstance(value.comparators[0], ast.Constant)
+                        and value.comparators[0].value is None):
+                    mod = local.get(value.left.id)
+                    if mod and mod[0] == "mod_or_none":
+                        local[value.left.id] = ("mod", mod[1])
             stop = isinstance(e.op, ast.Or)
             if any(t is stop for t in truths):
                 return ("bool", stop)
@@ -764,7 +777,7 @@ class Registry:
             raise _Undecided
         if isinstance(e, ast.Attribute):
             base = self._eval(ctx, e.value, env, depth)
-            if base[0] in ("mod", "mod_or_none"):
+            if base[0] == "mod":
                 q = f"{base[1]}.{e.attr}"
                 module_node = self.index.modules[base[1]][1]
                 if (q in purity.class_defs and purity._unique(q)
@@ -814,7 +827,7 @@ class Registry:
                     kind, ref = self.guard_member(receiver[1], e.func.attr)
                     if kind == "method" and self._constant_method(ref):
                         return ("bool", single_body(ref.node).value.value)
-            if ident and ident[0] == "func" and depth < 3:
+            if ident and ident[0] == "func" and depth < 1:
                 return self._inline(e, ident[1], ctx, env, depth)
         raise _Undecided
 
@@ -848,7 +861,12 @@ class Registry:
                 or a.kwonlyargs or a.posonlyargs or a.defaults or call.keywords
                 or len(call.args) != len(a.args)):
             raise _Undecided
-        local = {p.arg: self._eval(ctx, arg, env, depth) for p, arg in zip(a.args, call.args)}
+        if len(a.args) != 1 or not isinstance(call.args[0], ast.Name):
+            raise _Undecided
+        instance = env.get(call.args[0].id)
+        if not instance or instance[0] != "inst":
+            raise _Undecided
+        local = {a.args[0].arg: instance}
         child = self.purity.ctx_for(module, fn, None)
         body = list(fn.body)
         if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
@@ -873,8 +891,8 @@ class Registry:
         for cls in mro:
             module, node = purity.class_defs[cls]
             mctx = purity.module_ctx(module)
-            if any(kw.arg == "metaclass" and purity.identity(mctx, kw.value) != ("ext", "abc.ABCMeta")
-                   for kw in node.keywords):
+            if node.decorator_list or any(kw.arg != "metaclass" or purity.identity(
+                    mctx, kw.value) != ("ext", "abc.ABCMeta") for kw in node.keywords):
                 return False
             for item in node.body:
                 names = ([item.name] if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))

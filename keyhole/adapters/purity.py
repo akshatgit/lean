@@ -405,6 +405,7 @@ class Hole:
 class Purity:
     def __init__(self, index, models: set[str], policy=None, assumptions=None):
         self.certified_functions = set()
+        self.residual_constructors = {}
         self.certified_logging = False
         self.receiver_types = None
         self.suppressed_lines = {}
@@ -1642,6 +1643,20 @@ class Purity:
         self.__dict__["_dyn_index"] = out
         return out
 
+    def _super_defs(self, owner, attr):
+        subtree = {owner, *self._descendants(owner)}
+        ancestors = self._ancestors(owner)
+        if (not ancestors or any(len(self.bases.get(cls, ())) > 1 for cls in subtree)
+                or any(base != ("builtin", "object") and (not base or base[0] != "class")
+                       for cls in ancestors for base in self.bases.get(cls, ()))):
+            return self._method_defs_all(owner, attr)
+        if self._class_dynamic(subtree | set(ancestors)):
+            return None
+        bases = self.bases.get(owner, ())
+        if not bases or bases[0] == ("builtin", "object"):
+            return []
+        return self._method_defs(bases[0][1], attr, exact=True, instance=False)
+
     def _method_defs_all(self, q: str, name: str, *, exact=False):
         """Every definition of `name` in q's hierarchy (no MRO resolution).  Used for
         fingerprints and `super()` and as the fallback of `_method_defs`."""
@@ -1685,6 +1700,9 @@ class Purity:
         name = ".".join(filter(None, (module, owner_class, fn.name)))
         if registry and registry.is_bound_dispatch(name):
             return False
+        if fn in self.residual_constructors:
+            self._note({self.residual_constructors[fn]})
+            return True
         if fn in self.certified_functions:
             return True
         key = id(fn)
@@ -1902,10 +1920,9 @@ class Purity:
                 and isinstance(func.value, ast.Call)
                 and self.identity(ctx, func.value.func) == ("ext", "anyio.Path")):
             return True, True
-        if (isinstance(func.value, ast.Call) and not func.value.args and ctx.owner
+        if (isinstance(func.value, ast.Call) and not (func.value.args or func.value.keywords) and ctx.owner
                 and self.identity(ctx, func.value.func) == ("builtin", "super")):
-            # super().m(...): dispatches within the owner's hierarchy (siblings included)
-            defs = self._method_defs_all(ctx.owner, attr)
+            defs = self._super_defs(ctx.owner, attr)
             if defs is None:
                 return False, False
             others = [d for d in defs if d[1] is not ctx.fn]
@@ -2210,11 +2227,16 @@ class Purity:
     def _closure(self, roots, local_refs=None, *, exact_methods=False):
         seen = set()
         pending = list(roots)
+        exact_pending = []
+        expanded = set()
         included_logging = False
-        while pending:
-            symbol = pending.pop()
-            if symbol in seen:
+        while pending or exact_pending:
+            exact_edge = not pending
+            symbol = exact_pending.pop() if exact_edge else pending.pop()
+            if symbol in seen and (exact_edge or symbol in expanded):
                 continue
+            if not exact_edge:
+                expanded.add(symbol)
             if symbol in self.class_defs:
                 seen.add(symbol)
                 for cls in self._ancestors(symbol) or [symbol]:
@@ -2239,7 +2261,7 @@ class Purity:
                 continue
             seen.add(symbol)
             ctx = self.ctx_for(ref.module, ref.node, ref.owner_class)
-            if ctx.owner and not (exact_methods and symbol in roots):
+            if ctx.owner and not exact_edge and not (exact_methods and symbol in roots):
                 overrides = self._method_defs_all(ctx.owner, ref.node.name) or []
                 pending.extend(f"{m}.{c}.{n.name}" for m, n, c in overrides)
             scopes = [(ctx, stmt) for stmt in ref.node.body]
@@ -2263,8 +2285,12 @@ class Purity:
                                            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)))
                     if (scope.owner and isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call)
                             and self.identity(scope, func.value.func) == ("builtin", "super")):
-                        pending.extend(f"{m}.{c}.{n.name}" for m, n, c in
-                                       self._method_defs_all(scope.owner, func.attr) or ())
+                        if not (func.value.args or func.value.keywords):
+                            exact_pending.extend(f"{m}.{c}.{n.name}" for m, n, c in
+                                                 self._super_defs(scope.owner, func.attr) or ())
+                        else:
+                            pending.extend(f"{m}.{c}.{n.name}" for m, n, c in
+                                           self._method_defs_all(scope.owner, func.attr) or ())
                     for arg in [*call.args, *(k.value for k in call.keywords)]:
                         callback = self.identity(scope, arg)
                         if callback and callback[0] == "func":

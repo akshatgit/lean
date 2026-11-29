@@ -205,7 +205,10 @@ def admit(index, directory, db_stack_symbols):
         if any(e.id == row["id"] or (e.symbol == row["target"]["symbol"] and e.kind == "effects")
                for e in ordinary):
             continue
-        ordinary.append(parse_entry(row))
+        entry = parse_entry(row)
+        ordinary.append(entry)
+        if entry.symbol.endswith(".__init__") and entry.symbol in index.functions:
+            p.residual_constructors[index.functions[entry.symbol].node] = entry.key
     index.assumptions = p.assumptions = AssumptionSet(ordinary)
     index.assumptions.resolve(p)
     p.residual_logging = next((e for e in ordinary if e.symbol and p.is_logging_hub(e.symbol)

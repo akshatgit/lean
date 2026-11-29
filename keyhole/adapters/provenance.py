@@ -194,9 +194,172 @@ class ConfigIndex:
         self.poisoned_leaves: set[str] = set()     # written somewhere outside its class
         self.poisoned_classes: set[str] = set()    # every field may be written
         self.notes: list[str] = []
+        self.module_flags: set[str] = set()
+        self.poisoned_module_flags: set[str] = set()
+        self._flag_sources = {}
+        self._bool_flags = set()
+        self._index_module_flags()
         if self.settings:
             for module, (_path, tree) in index.modules.items():
                 self._scan(module, tree)
+
+    def _index_module_flags(self):
+        purity = self.purity
+        assignments = {}
+        initial_targets = set()
+        imports = {}
+        for module, (_, tree) in self.index.modules.items():
+            for stmt in tree.body:
+                target = (stmt.target if isinstance(stmt, ast.AnnAssign) else stmt.targets[0]
+                          if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 else None)
+                if isinstance(target, ast.Name) and stmt.value is not None:
+                    initial_targets.add(target)
+                    assignments[f"{module}.{target.id}"] = module, stmt.value
+                if isinstance(stmt, ast.ImportFrom):
+                    for alias in stmt.names:
+                        name = alias.asname or alias.name
+                        if name in self.index.imports[module]:
+                            imports[f"{module}.{name}"] = self.index.imports[module][name]
+        if not any(isinstance(n, (ast.Call, ast.Subscript))
+                   and purity.identity(purity.module_ctx(module), n.func if isinstance(n, ast.Call) else n.value)
+                   in {("ext", "os.getenv"), ("ext", "os.environ.get"), ("ext", "os.environ")}
+                   for module, expr in assignments.values() for n in ast.walk(expr)):
+            return
+        candidates = assignments.keys() | imports.keys()
+        self.poisoned_module_flags.update(q for q in candidates
+                                          if not purity._unique(q) or q.rpartition(".")[0] in purity.star_modules)
+        self._scan_flag_writes(candidates, initial_targets)
+        while True:
+            size = len(self.module_flags)
+            for q, source in imports.items():
+                if q not in self.poisoned_module_flags and source in self.module_flags:
+                    self._record_flag(q, self._flag_sources[source], source in self._bool_flags)
+            for q, (module, expr) in assignments.items():
+                if q in self.module_flags or q in self.poisoned_module_flags or module in purity.star_modules:
+                    continue
+                ctx = purity.module_ctx(module)
+                info = self._env_expr(ctx, expr)
+                if info and info[0]:
+                    self._record_flag(q, self.lookup_module_flag(ctx, expr) or q, info[1])
+            if size == len(self.module_flags):
+                break
+
+    def _scan_flag_writes(self, candidates, initial_targets):
+        purity = self.purity
+        # Check writes before following aliases so a re-export cannot launder a
+        # poisoned binding. Unknown receivers of named writes may also be module aliases.
+        from .registry import scoped_nodes
+        leaves = {q.rpartition(".")[2] for q in candidates}
+        ambiguous = set()
+        for module, (_, tree) in self.index.modules.items():
+            for node, fn, owner in scoped_nodes(tree):
+                if fn is None and owner is None:
+                    # Stores nested in expressions and pattern/exception bindings
+                    # are not necessarily counted as top-level assignments.
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                        if node not in initial_targets and node.id in leaves:
+                            self.poisoned_module_flags.add(f"{module}.{node.id}")
+                    elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+                        name = node.rest if isinstance(node, ast.MatchMapping) else node.name
+                        if name in leaves:
+                            self.poisoned_module_flags.add(f"{module}.{name}")
+                if (isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del))
+                        and isinstance(node.value, ast.Call)):
+                    ctx = purity.ctx_for(module, fn, owner) if fn else purity.module_ctx(module)
+                    ident = purity.identity(ctx, node.value.func)
+                    key = node.slice
+                    name = key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
+                    if ident == ("builtin", "globals") and not node.value.args:
+                        if name is None:
+                            self.poisoned_module_flags.update(q for q in candidates if q.rpartition(".")[0] == module)
+                        else:
+                            self.poisoned_module_flags.add(f"{module}.{name}")
+                        continue
+                    if ident != ("builtin", "vars") or len(node.value.args) != 1:
+                        continue
+                    receiver = node.value.args[0]
+                elif (isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del))
+                        and isinstance(node.value, ast.Attribute) and node.value.attr == "__dict__"):
+                    receiver, key = node.value.value, node.slice
+                    name = key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
+                elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    receiver, name = node.value, node.attr
+                elif isinstance(node, ast.Call) and len(node.args) >= 2:
+                    ctx = purity.ctx_for(module, fn, owner) if fn else purity.module_ctx(module)
+                    if purity.identity(ctx, node.func) not in {("builtin", "setattr"), ("builtin", "delattr")}:
+                        continue
+                    receiver, key = node.args[:2]
+                    name = key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
+                else:
+                    continue
+                if name is not None and name not in leaves:
+                    continue
+                ctx = purity.ctx_for(module, fn, owner) if fn else purity.module_ctx(module)
+                base = purity.identity(ctx, receiver)
+                if base and base[0] == "module":
+                    if name is None:
+                        self.poisoned_module_flags.update(q for q in candidates if q.rpartition(".")[0] == base[1])
+                    else:
+                        self.poisoned_module_flags.add(f"{base[1]}.{name}")
+                elif (not base or base[0] == "global") and name is not None:
+                    ambiguous.add(name)
+        self.poisoned_module_flags.update(q for q in candidates if q.rpartition(".")[2] in ambiguous)
+
+    def _record_flag(self, name, source, boolean):
+        self.module_flags.add(name)
+        self._flag_sources[name] = source
+        if boolean:
+            self._bool_flags.add(name)
+
+    def lookup_module_flag(self, ctx, expr):
+        if ctx.module in self.purity.star_modules:
+            return None
+        if isinstance(expr, ast.Name) and expr.id not in ctx.bindings:
+            return self._flag_sources.get(f"{ctx.module}.{expr.id}")
+        if isinstance(expr, ast.Attribute):
+            base = self.purity.identity(ctx, expr.value)
+            if base and base[0] == "module":
+                return self._flag_sources.get(f"{base[1]}.{expr.attr}")
+        return None
+
+    def _env_expr(self, ctx, expr):
+        """Return (depends on env, definitely bool) for a closed immutable expression."""
+        flag = self.lookup_module_flag(ctx, expr)
+        if flag:
+            return True, flag in self._bool_flags
+        if isinstance(expr, ast.Constant) and type(expr.value) in (str, bool, type(None)):
+            return False, type(expr.value) is bool
+        if isinstance(expr, ast.Subscript) and self.purity.identity(ctx, expr.value) == ("ext", "os.environ"):
+            if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, str):
+                return True, False
+        if isinstance(expr, ast.Call) and not expr.keywords:
+            ident = self.purity.identity(ctx, expr.func)
+            if ident in {("ext", "os.getenv"), ("ext", "os.environ.get")} and 1 <= len(expr.args) <= 2:
+                if all(isinstance(a, ast.Constant) and type(a.value) in (str, type(None)) for a in expr.args):
+                    return True, False
+            if ident == ("builtin", "bool") and len(expr.args) == 1:
+                args, boolean = expr.args, True
+            elif isinstance(expr.func, ast.Attribute) and expr.func.attr in ("lower", "strip") and not expr.args:
+                args, boolean = [expr.func.value], False
+            else:
+                return None
+        elif isinstance(expr, ast.Compare) and all(isinstance(op, (ast.Eq, ast.NotEq, ast.In)) for op in expr.ops):
+            args, boolean = [expr.left, *expr.comparators], True
+        elif isinstance(expr, ast.Tuple) and all(isinstance(x, ast.Constant) for x in expr.elts):
+            return False, False
+        elif isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            args, boolean = [expr.operand], True
+        elif isinstance(expr, (ast.BoolOp, ast.IfExp)):
+            args = expr.values if isinstance(expr, ast.BoolOp) else [expr.test, expr.body, expr.orelse]
+            boolean = None
+        else:
+            return None
+        infos = [self._env_expr(ctx, arg) for arg in args]
+        if any(info is None for info in infos):
+            return None
+        if boolean is None:
+            boolean = all(b for _, b in (infos[1:] if isinstance(expr, ast.IfExp) else infos))
+        return any(derived for derived, _ in infos), boolean
 
     def _reaches_base_settings(self, q, seen) -> bool:
         if q in seen:
@@ -386,6 +549,13 @@ class ConfigIndex:
         return found[0] if found[0][0] == "inst" else None
 
     def field_name(self, ctx, expr, excluded):
+        root = expr
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if isinstance(root, ast.Name) and root.id not in excluded:
+            flag = self.lookup_module_flag(ctx, expr)
+            if flag:
+                return flag
         if not self.settings or not isinstance(expr, ast.Attribute):
             return None
         t = self.settings_type(ctx, expr.value, excluded)
@@ -395,6 +565,8 @@ class ConfigIndex:
 
     def boolean(self, name):
         cls, _, leaf = name.rpartition(".")
+        if name in self.module_flags:
+            return name in self._bool_flags
         return self.purity._field_type(cls, leaf) == ("val", "bool")
 
 
