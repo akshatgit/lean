@@ -881,6 +881,78 @@ class Registry:
             local[stmt.targets[0].id] = self._eval(child, stmt.value, local, depth + 1)
         return self._eval(child, body[-1].value, local, depth + 1)
 
+    def _identity_class_decorator(self, mctx, dec) -> bool:
+        """True if `dec` is a repository decorator (or decorator factory) that returns its
+        class argument unchanged without mutating class hooks or virtual subclass tables."""
+        purity = self.purity
+        factory = isinstance(dec, ast.Call)
+        ident = purity.identity(mctx, dec.func if factory else dec)
+        if not ident or ident[0] != "func" or ident[1] not in purity.toplevel_funcs:
+            return False
+        _mod, fn = purity.toplevel_funcs[ident[1]]
+        if fn.decorator_list or isinstance(fn, ast.AsyncFunctionDef):
+            return False
+        if factory:
+            # Decorator factory: returns a single nested function taking the class.
+            rets = [n for n in ast.walk(fn) if isinstance(n, ast.Return) and n is not fn]
+            # Only inspect returns directly inside fn (not inside nested defs).
+            direct_rets = []
+            nested_defs = {}
+            def _collect_direct(stmts):
+                for s in stmts:
+                    if isinstance(s, ast.FunctionDef):
+                        nested_defs[s.name] = s
+                        continue
+                    if isinstance(s, (ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    if isinstance(s, ast.Return):
+                        direct_rets.append(s)
+                        continue
+                    for child in ast.iter_child_nodes(s):
+                        if isinstance(child, list):
+                            _collect_direct(child)
+                    for field_name in ("body", "orelse", "finalbody"):
+                        sub = getattr(s, field_name, None)
+                        if isinstance(sub, list):
+                            _collect_direct(sub)
+                    for h in getattr(s, "handlers", ()):
+                        _collect_direct(h.body)
+            _collect_direct(fn.body)
+            if not direct_rets or any(not isinstance(r.value, ast.Name) or r.value.id not in nested_defs for r in direct_rets):
+                return False
+            targets = [nested_defs[r.value.id] for r in direct_rets]
+        else:
+            targets = [fn]
+        for target in targets:
+            if target.decorator_list or isinstance(target, ast.AsyncFunctionDef):
+                return False
+            args = target.args
+            if len(args.args) != 1 or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg:
+                return False
+            cls_param = args.args[0].arg
+            # Collect returns directly in target; reject any mutation of cls_param.
+            t_rets = []
+            for node in ast.walk(target):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not target:
+                    return False
+                if isinstance(node, ast.Return):
+                    t_rets.append(node)
+                if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
+                    lhs = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target]
+                    for t in lhs:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name) and sub.id == cls_param:
+                                return False
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == cls_param:
+                        return False
+                    if isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr"):
+                        if node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == cls_param:
+                            return False
+            if not t_rets or any(not isinstance(r.value, ast.Name) or r.value.id != cls_param for r in t_rets):
+                return False
+        return True
+
     def _plain_class(self, q):
         """q's instances report their class honestly: no metaclass other than ABCMeta,
         no `__class__` override, no dynamic attribute hooks on its MRO."""
@@ -891,8 +963,9 @@ class Registry:
         for cls in mro:
             module, node = purity.class_defs[cls]
             mctx = purity.module_ctx(module)
-            if node.decorator_list or any(kw.arg != "metaclass" or purity.identity(
-                    mctx, kw.value) != ("ext", "abc.ABCMeta") for kw in node.keywords):
+            if any(not self._identity_class_decorator(mctx, d) for d in node.decorator_list) or any(
+                    kw.arg != "metaclass" or purity.identity(
+                        mctx, kw.value) != ("ext", "abc.ABCMeta") for kw in node.keywords):
                 return False
             for item in node.body:
                 names = ([item.name] if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))

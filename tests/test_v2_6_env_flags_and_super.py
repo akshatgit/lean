@@ -177,3 +177,37 @@ def test_guard_summary_module_flag(tmp_path):
         index = adapter.last_index
         verdict = verify_helper_guard(tmp_path, index, index.functions['app.check'], claim)
         assert (verdict.status == 'VERIFIED') == (not shadowed)
+
+
+@pytest.mark.parametrize('mutates', [False, True])
+def test_identity_class_decorator_in_binding_decide(tmp_path, mutates):
+    dec = (
+        'def register(tag):\n'
+        '    def decorator(cls):\n'
+        + ('        cls.__instancecheck__ = lambda self, x: True\n' if mutates else '        _ = tag\n')
+        + '        return cls\n'
+        '    return decorator\n'
+        '@register("stub")\n'
+        'class Stub:'
+    )
+    app = _app().replace('def get_guarded():', FACTORIES.replace(
+        'def __init__(self, service): pass', 'def __init__(self, service): service.configure()')
+        + '\ndef get_guarded():').replace('service = get_service("reader")',
+                                          'service = get_service("reader", AuthFactory())').replace(
+        'class Stub:', dec).replace(
+        'class Reader:', 'class Reader:\n    @staticmethod\n    def configure(): pass')
+    bindings = _project(tmp_path, ROUTES, app)
+    adapter = FastAPISQLAlchemyAdapter()
+    adapter.extract(tmp_path, {}, bindings=bindings)
+    cert = proposal(adapter.last_index.purity, 'app.BaseFactory.__init__')
+    cert_dir = tmp_path / '.keyhole/certs'
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    (cert_dir / 'H-0001.yaml').write_text(yaml.safe_dump(cert))
+    ep, = adapter.extract(tmp_path, {}, bindings=bindings)
+    if mutates:
+        assert _capable(ep)
+    else:
+        assert not _capable(ep)
+        assert 'pruned' in ep.assumptions['binding-init:reader']
+        assert [(e.kind, e.resource) for e in ep.effects] == [('read', 'Doc')]
+
