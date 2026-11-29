@@ -43,10 +43,13 @@ from __future__ import annotations
 
 import ast
 import builtins as _builtins
+
 from importlib.resources import files
+from types import SimpleNamespace
 
 import yaml
-from types import SimpleNamespace
+
+from .provenance import JWT_DECODERS
 
 # --------------------------------------------------------------------------- tables
 
@@ -94,8 +97,9 @@ LOGGER_TYPES = {"structlog.BoundLogger", "structlog.stdlib.BoundLogger", "loggin
 
 # External return types worth knowing (identity -> value type).
 EXT_RETURNS = {
+    **{decoder: "dict" for decoder in JWT_DECODERS},
     "uuid.uuid4": "uuid.UUID", "uuid.uuid1": "uuid.UUID", "uuid.uuid5": "uuid.UUID",
-    "os.getenv": "str", "os.path.join": "str", "os.path.basename": "str",
+    "os.path.join": "str", "os.path.basename": "str",
     "os.path.dirname": "str", "os.path.realpath": "str", "os.path.abspath": "str",
     "os.path.exists": "bool", "json.dumps": "str", "time.time": "float",
     "time.monotonic": "float", "time.perf_counter": "float",
@@ -149,6 +153,22 @@ EXT_INSTANCE_TYPES = {
 } | {f"{m}.{n}" for m in ("fastapi.responses", "starlette.responses")
      for n in ("Response", "JSONResponse", "HTMLResponse", "PlainTextResponse",
                "RedirectResponse", "StreamingResponse", "FileResponse", "ORJSONResponse")}
+MAPPING_TYPES = {"typing.Mapping", "collections.abc.Mapping", "starlette.datastructures.Headers",
+                 "starlette.datastructures.QueryParams", "starlette.datastructures.ImmutableMultiDict"}
+MAPPING_METHODS = {"get", "keys", "items", "values", "__contains__"}
+MAPPING_DICT_BASES = {"dict", "typing.Dict", "typing.MutableMapping", "collections.abc.MutableMapping",
+                      "collections.UserDict", "collections.defaultdict", "collections.OrderedDict",
+                      "collections.ChainMap", "collections.Counter"}
+REQUEST_TYPES = {"fastapi.Request", "starlette.requests.Request", "starlette.requests.HTTPConnection",
+                 "fastapi.WebSocket", "starlette.websockets.WebSocket"}
+APP_TYPES = {"fastapi.FastAPI", "fastapi.applications.FastAPI", "starlette.applications.Starlette"}
+REQUEST_CONTAINERS = {"headers": ("mapping", "starlette.datastructures.Headers"),
+                      "query_params": ("mapping", "starlette.datastructures.QueryParams"),
+                      "cookies": ("val", "dict"), "path_params": ("val", "dict"),
+                      "scope": ("val", "dict")}
+PATH_TYPES = {name for name in EXT_VALUE_CLASSES if name.startswith("pathlib.")}
+PATH_READ_METHODS = {method for cls, method in VAL_METHOD_RETURNS if cls == "pathlib.Path"} | {"iterdir"}
+SCHEME_PARAM = "fastapi.security.utils.get_authorization_scheme_param"
 EXT_INSTANCE_DATA_ATTRS = {"headers", "cookies", "query_params", "path_params", "url",
                            "base_url", "method", "client", "filename", "content_type",
                            "size", "status_code", "media_type", "body"}
@@ -232,6 +252,7 @@ class _Ctx:
         # assumptions any inferred type here rests on.  Types are memoised per name, so
         # the dependency is kept per function and never cleared.
         self.type_deps: set = set()
+        self.guards = {}  # guarded Name loads, keyed by AST occurrence
         self.self_name = None
         self.cls_name = None
         if fn is not None:
@@ -262,6 +283,28 @@ class _Ctx:
         for stmt in fn.body:
             for node in ast.walk(stmt):
                 self._collect_node(node)
+                if isinstance(node, ast.If):
+                    self._collect_guard(node)
+
+    def _collect_guard(self, stmt):
+        test = stmt.test
+        if not (isinstance(test, ast.Call) and len(test.args) == 2 and not test.keywords
+                and isinstance(test.args[0], ast.Name)):
+            return
+        name = test.args[0].id
+        writes = _Ctx(self.module, None, self.owner)
+        loads = []
+        for part in stmt.body:
+            for node in ast.walk(part):
+                # A closure can run later, after the tested binding has changed.
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    return
+                writes._collect_node(node)
+                if name in writes.bindings:
+                    return
+                if isinstance(node, ast.Name) and node.id == name:
+                    loads.append(node)
+        self.guards.update((load, test) for load in loads)
 
     def _collect_node(self, node):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -284,7 +327,14 @@ class _Ctx:
         elif isinstance(node, ast.Assign):
             if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 self._bind(node.targets[0].id, "assign", (node.value, None))
+            elif len(node.targets) == 1 and isinstance(node.targets[0], (ast.Tuple, ast.List)):
+                targets = node.targets[0].elts
+                if all(isinstance(t, ast.Name) for t in targets):
+                    for target in targets:
+                        self._bind(target.id, "unpack", (node.value, len(targets)))
             # other target shapes are picked up as plain Store names below
+        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            self._bind(node.target.id, "iteration", node.iter)
         elif isinstance(node, ast.AnnAssign):
             if isinstance(node.target, ast.Name):
                 self._bind(node.target.id, "assign", (node.value, node.annotation))
@@ -309,10 +359,25 @@ class _Ctx:
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             self._bind(node.id, "store", node)
 
+    @classmethod
+    def class_scope(cls, module, owner):
+        """Collect names introduced in the class namespace, excluding method locals."""
+        ctx = cls(module, None, None)
+        todo = list(owner.body)
+        while todo:
+            node = todo.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                ctx._bind(node.name, "member", node)
+            else:
+                ctx._collect_node(node)
+                todo.extend(ast.iter_child_nodes(node))
+        ctx.finalize()
+        return ctx
+
     def finalize(self):
         """A simple-assignment target is recorded twice (assign + store); drop the echo."""
         for name, items in self.bindings.items():
-            assigns = sum(1 for kind, _ in items if kind in ("assign", "aug", "with"))
+            assigns = sum(1 for kind, _ in items if kind in ("assign", "aug", "with", "iteration", "unpack"))
             stores = [item for item in items if item[0] == "store"]
             keep = [item for item in items if item[0] != "store"]
             # every "assign" produced exactly one matching Store name node
@@ -390,6 +455,8 @@ class Purity:
         def bump(name):
             self.module_bind_count[(module, name)] = self.module_bind_count.get((module, name), 0) + 1
 
+        package_imports = set()
+
         def visit(stmts, top):
             for node in stmts:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -402,7 +469,13 @@ class Purity:
                         self.class_defs[f"{module}.{node.name}"] = (module, node)
                 elif isinstance(node, (ast.Import, ast.ImportFrom)):
                     for alias in node.names:
-                        bump(alias.asname or alias.name.split(".")[0])
+                        bound = alias.asname or alias.name.split(".")[0]
+                        if top and isinstance(node, ast.Import) and not alias.asname:
+                            # import pkg.a and import pkg.b bind the same package.
+                            if bound in package_imports:
+                                continue
+                            package_imports.add(bound)
+                        bump(bound)
                 elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                     simple = (len(targets) == 1 and isinstance(targets[0], ast.Name)
@@ -852,13 +925,19 @@ class Purity:
                 return ("sqlmodel_session",)
             if name in EXT_BASE_OK_EXACT and "Exception" in name:
                 return ("val", "exception")
+            if name in MAPPING_TYPES:
+                return ("mapping", name)
+            if name in REQUEST_TYPES and any(self.subclasses.get(t) for t in REQUEST_TYPES):
+                return None
+            if name in PATH_TYPES and any(self.subclasses.get(t) for t in PATH_TYPES):
+                return None
             if name in TYPING_CONCRETE:
                 return ("val", TYPING_CONCRETE[name])
             if name in EXT_VALUE_CLASSES:
                 return ("val", name)
             if name in LOGGER_TYPES:
                 return ("logger",)
-            if name in EXT_INSTANCE_TYPES:
+            if name in EXT_INSTANCE_TYPES | APP_TYPES:
                 return ("extinst", name)
         return None
 
@@ -896,6 +975,11 @@ class Purity:
                 first.append(self.ann_type(ctx, payload))
             elif kind == "exact":
                 first.append(payload)
+            elif kind == "unpack":
+                expr, arity = payload
+                first.append(("val", "str") if self.etype(ctx, expr) == ("str_tuple", arity) else None)
+            elif kind == "iteration":
+                first.append(("val", "pathlib.Path") if self.etype(ctx, payload) == ("path_iterator",) else None)
             elif kind == "with":
                 first.append(self._entered_type(ctx, payload))
             elif kind == "aug":
@@ -1038,6 +1122,14 @@ class Purity:
         if isinstance(e, ast.Tuple):
             return ("val", "tuple")
         if isinstance(e, ast.Name):
+            guard = ctx.guards.get(e)
+            if guard and self.identity(ctx, guard.func) == ("builtin", "isinstance"):
+                spec = guard.args[1]
+                ident = self.identity(ctx, spec)
+                if ident and ((ident[0] == "ext" and ident[1] in MAPPING_TYPES | {"pathlib.Path"})
+                              or (ident[0] == "builtin" and ident[1] in {
+                                  "str", "bytes", "dict", "list", "tuple", "set", "frozenset"})):
+                    return self.ann_type(ctx, spec)
             return self.name_type(ctx, e.id)
         if isinstance(e, ast.NamedExpr):
             return self.etype(ctx, e.value)
@@ -1054,7 +1146,8 @@ class Purity:
             left = self.etype(ctx, e.left)
             if left == ("val", "str") and isinstance(e.op, ast.Mod):
                 return left
-            if left == ("val", "pathlib.Path") and isinstance(e.op, ast.Div):
+            if (left == ("val", "pathlib.Path") and isinstance(e.op, ast.Div)
+                    and self.etype(ctx, e.right) in {left, ("val", "str")}):
                 return left
             if (left is not None and left[0] == "val" and left[1] in ("str", "bytes", "list", "tuple")
                     and isinstance(e.op, ast.Add) and self.etype(ctx, e.right) == left):
@@ -1079,6 +1172,12 @@ class Purity:
                 return None
             if base[0] == "inst":
                 return self._field_type(base[1], e.attr)
+            if base[0] == "extinst" and base[1] in APP_TYPES:
+                if e.attr == "root_path" and not any(self.subclasses.get(t) for t in APP_TYPES):
+                    return ("val", "str")
+                return None
+            if base[0] == "extinst" and base[1] in REQUEST_TYPES and e.attr in REQUEST_CONTAINERS:
+                return REQUEST_CONTAINERS[e.attr]
             if base[0] == "extinst" and e.attr in EXT_INSTANCE_DATA_ATTRS:
                 return ("val", "framework-data")
             if base == ("val", "pathlib.Path") and e.attr in ("parent",):
@@ -1141,6 +1240,18 @@ class Purity:
             if kind == "class":
                 return ("inst", name)
             if kind == "ext":
+                if name == "os.getenv":
+                    # A missing key returns the supplied default verbatim.
+                    if any(isinstance(arg, ast.Starred) for arg in call.args) or any(
+                            kw.arg is None for kw in call.keywords):
+                        return None
+                    default = (call.args[1] if len(call.args) > 1 else
+                               next((kw.value for kw in call.keywords if kw.arg == "default"), None))
+                    if default is None:
+                        return ("val", "str")
+                    return self._join_optional([("val", "str"), self.etype(ctx, default)])
+                if name == SCHEME_PARAM:
+                    return ("str_tuple", 2)
                 if name == "json.loads" and len(call.args) == 1 and not call.keywords:
                     return ("json_value",)
                 if name in SCHEDULERS and not self.subclasses.get(name):
@@ -1162,6 +1273,16 @@ class Purity:
             return None
         if isinstance(call.func, ast.Attribute):
             attr = call.func.attr
+            receiver = call.func.value
+            if (attr == "get" and isinstance(receiver, ast.Attribute) and receiver.attr == "scope"
+                    and call.args and isinstance(call.args[0], ast.Constant) and call.args[0].value == "app"
+                    and ([kw.arg for kw in call.keywords] in ([], ["default"]))
+                    and len(call.args) + len(call.keywords) <= 2
+                    and all(isinstance(v, ast.Constant) and v.value is None
+                            for v in [*call.args[1:], *(kw.value for kw in call.keywords)])
+                    and self.etype(ctx, receiver.value) in {("extinst", t) for t in REQUEST_TYPES}
+                    and not any(self.subclasses.get(t) for t in APP_TYPES)):
+                return ("extinst", "starlette.applications.Starlette")
             base_ident = self.identity(ctx, call.func.value)
             if base_ident and base_ident[0] == "class":
                 defs = self._method_defs(base_ident[1], attr, instance=False)
@@ -1177,6 +1298,15 @@ class Purity:
             if base is None or awaited and base[0] != "inst":
                 return None
             if base[0] == "val":
+                if base[1] == "str" and not self.exact_builtin(ctx, call.func.value):
+                    if self.subclasses.get("str") and any(
+                            self._methods(cls, attr) or self._class_dynamic([cls])
+                            for cls in self._descendants("str")):
+                        return None
+                if base[1] == "str" and attr in {"partition", "rpartition"}:
+                    return ("str_tuple", 3)
+                if base[1] == "pathlib.Path" and attr == "iterdir":
+                    return ("path_iterator",)
                 returned = VAL_METHOD_RETURNS.get((base[1], attr))
                 return ("val", returned) if returned else None
             if base[0] == "sqlexpr":
@@ -1275,17 +1405,21 @@ class Purity:
         return None if exact and len(out) > 1 else out
 
     # ---------------------------------------------------------------- abstract dispatch
-    def _mro(self, q: str):
+    def _mro(self, q: str, *, include_external=False):
         """C3 linearization over repository classes (external bases are trusted leaves,
         as in `_ancestors`).  None when it does not exist."""
         cache = self.__dict__.setdefault("_mro_cache", {})
-        if q in cache:
-            return cache[q]
-        cache[q] = None   # cycle guard
-        parents = [b[1] for b in self.bases.get(q, []) if b and b[0] == "class"]
+        key = (q, include_external)
+        if key in cache:
+            return cache[key]
+        cache[key] = None   # cycle guard
+        bases = self.bases.get(q, [])
+        if include_external and any(not b or b[0] not in {"class", "ext", "builtin"} for b in bases):
+            return None
+        parents = [b[1] for b in bases if b and (include_external or b[0] == "class")]
         seqs = []
         for p in parents:
-            m = self._mro(p)
+            m = self._mro(p, include_external=include_external)
             if m is None:
                 return None
             seqs.append(list(m))
@@ -1298,7 +1432,7 @@ class Purity:
                 return None
             out.append(head)
             seqs = [s[1:] if s[0] == head else s for s in seqs]
-        cache[q] = out
+        cache[key] = out
         return out
 
     @staticmethod
@@ -1537,6 +1671,12 @@ class Purity:
     def _body_free(self, module: str, fn, owner_class) -> bool:
         if not self._decorators_ok(module, fn, owner_class):
             return False
+        registry = getattr(self.index, "registry", None)
+        name = ".".join(filter(None, (module, owner_class, fn.name)))
+        if registry and registry.bindings and name in registry.guarded_forward:
+            # Only the binding-aware extractor can check implicit property calls
+            # on the exact instance. A context-free proof would bypass them.
+            return False
         ctx = self.ctx_for(module, fn, owner_class)
         for stmt in fn.body:
             for node in ast.walk(stmt):
@@ -1629,7 +1769,7 @@ class Purity:
         return func
 
     def _dataclass_slot_store(self, ctx, call):
-        """object.__setattr__(self, literal, value) writing a dataclass-generated slot."""
+        """object.__setattr__(self, literal, value) writing a plain dataclass field."""
         if (not ctx.owner or ctx.fn.name != "__post_init__" or ctx.fn.decorator_list
                 or len(call.args) != 3 or call.keywords
                 or not isinstance(call.args[0], ast.Name) or call.args[0].id != ctx.self_name
@@ -1644,15 +1784,39 @@ class Purity:
         dec = cls.decorator_list[0]
         mctx = self.module_ctx(module)
         if (not isinstance(dec, ast.Call) or self.identity(mctx, dec.func) != ("ext", "dataclasses.dataclass")
-                or not any(k.arg == "slots" and isinstance(k.value, ast.Constant) and k.value.value is True
+                or not any(k.arg in {"frozen", "slots"} and isinstance(k.value, ast.Constant) and k.value.value is True
                            for k in dec.keywords)):
             return False
-        for item in cls.body:
-            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id == field:
-                ann = item.annotation.value if isinstance(item.annotation, ast.Subscript) else item.annotation
-                ident = self.identity(mctx, ann)
-                return bool(ident and ident[0] == "builtin" and ident[1] in BUILTIN_VALUE_TYPES)
-        return False
+        scope = _Ctx.class_scope(module, cls)
+        if len(scope.bindings.get(field, ())) != 1:
+            return False
+        declarations = [s for s in cls.body if isinstance(s, ast.AnnAssign)
+                        and isinstance(s.target, ast.Name) and s.target.id == field and s.simple]
+        if len(declarations) != 1:
+            return False
+        item = declarations[0]
+        ann = item.annotation
+        if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+            try:
+                ann = ast.parse(ann.value, mode="eval").body
+            except SyntaxError:
+                return False
+        head = ann.value if isinstance(ann, ast.Subscript) else ann
+        if isinstance(head, (ast.Name, ast.Attribute)):
+            ident = self.identity(scope, head)
+            if not ident or ident[0] == "global" or ident[1] in {
+                    "typing.ClassVar", "typing_extensions.ClassVar", "dataclasses.InitVar"}:
+                return False
+        value = item.value
+        if isinstance(value, ast.Call) and self.identity(scope, value.func) == ("ext", "dataclasses.field"):
+            if value.args or any(kw.arg is None for kw in value.keywords):
+                return False
+            if any(kw.arg == "default_factory" and not self.callable_ref_free(scope, kw.value)
+                   for kw in value.keywords):
+                return False
+            value = next((kw.value for kw in value.keywords if kw.arg == "default"), None)
+        # An arbitrary class-level default can itself implement __set__.
+        return value is None or isinstance(value, ast.Constant) or self.exact_builtin(scope, value)
 
     def _call_free(self, ctx: _Ctx, call: ast.Call) -> tuple[bool, bool]:
         func = self._callee(ctx, call)
@@ -1739,6 +1903,20 @@ class Purity:
                     return True, True
         if base is None:
             return False, False
+        if base[0] == "mapping":
+            if attr not in MAPPING_METHODS or not self._kw_guard(ctx, call):
+                return False, True
+            bases = MAPPING_TYPES | (MAPPING_DICT_BASES if base[1] in {"typing.Mapping", "collections.abc.Mapping"} else set())
+            hooks = (attr, "__getattribute__", "__getitem__", "__missing__", "__iter__", "__len__")
+            for root in bases:
+                for sub in self.subclasses.get(root, ()):
+                    for other in [sub, *self._descendants(sub)]:
+                        for hook in hooks:
+                            for item in self._methods(other, hook):
+                                if not self.function_free(self.class_defs[other][0], item,
+                                                          self.class_defs[other][1].name):
+                                    return False, True
+            return True, True
         if base == ("json_value",):
             # The standard decoder yields exact builtin values. A missing
             # method raises; no application override can run on this receiver.
@@ -1746,6 +1924,10 @@ class Purity:
         if base == ("binary_file_reader",):
             return attr == "read" and not call.args and not call.keywords, True
         if base[0] == "val":
+            if base[1] in PATH_TYPES and attr not in PATH_READ_METHODS:
+                if attr == "open" and self._entered_type(ctx, call) == ("binary_file_reader",):
+                    return True, True
+                return False, True
             if (base[1], attr) in VAL_HIGHER_ORDER_METHODS or not self._kw_guard(ctx, call):
                 return False, True
             if self.exact_builtin(ctx, func.value):
@@ -1764,7 +1946,7 @@ class Purity:
         if base[0] == "sqlexpr":
             return self._kw_guard(ctx, call), True
         if base[0] == "extinst":
-            if base[1] in ROUTER_TYPES:
+            if base[1] in ROUTER_TYPES | APP_TYPES:
                 return False, True
             return self._kw_guard(ctx, call), True
         if base[0] == "inst":
@@ -1830,7 +2012,11 @@ class Purity:
                 for arg in call.args)
         if name in NEUTRAL["pydantic_base"]:
             return self._kw_guard(ctx, call)
-        if name in NEUTRAL["orm_only"] or name.startswith(tuple(NEUTRAL["orm_only_prefix"])):
+        path_class, _, method = name.rpartition(".")
+        if path_class in PATH_TYPES and method not in PATH_READ_METHODS:
+            return False
+        if name not in EXT_FREE_EXACT and (
+                name in NEUTRAL["orm_only"] or name.startswith(tuple(NEUTRAL["orm_only_prefix"]))):
             if not self.orm_only or not self._kw_guard(ctx, call):
                 return False
             # HTTP clients accept custom auth flows, streaming content, and

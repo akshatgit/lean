@@ -43,9 +43,8 @@ STATEMENT_MODIFIERS = {"join", "outerjoin", "execution_options", "with_for_updat
 # Classmethods that build a NEW instance of a mapped model from other data.
 MODEL_FACTORIES = {"model_validate", "model_validate_json", "from_orm", "parse_obj",
                    "model_construct", "construct"}
-# How many helper calls deep a single endpoint is followed.  Recursion is cut by the call
-# stack; repeated helpers are answered from `summary_cache`, so depth costs little.
-MAX_HELPER_DEPTH = 6
+# Maximum acyclic helper/dependency depth. Active calls cut recursion independently.
+MAX_HELPER_DEPTH = 12
 # Extra helper depth allowed only below a principal dependency (the authentication chain
 # endpoint -> Depends(get_current_user) -> service -> credential lookup is deep by
 # design).  Recorded on the endpoint (`depth:principal-chain`) whenever it is used.
@@ -168,7 +167,10 @@ class _RepoIndex:
         self.methods_by_name: dict[str, list[_FunctionRef]] = {}
         self.classes: set[str] = set()
         self.guard_sources = {}
-        self.summary_cache: dict[tuple, object] = {}
+        self.summary_cache: dict[tuple, _HelperAnalysis] = {}
+        self.pure_cycles: dict[ast.AST, str | None] = {}
+        self.query_candidates: dict[ast.AST, bool] = {}
+        self.dep_cache: dict[tuple, _DepAnalysis] = {}
         self.relevance_cache: dict[str, bool] = {}
         self.global_types: dict[tuple[str, str], str] = {}
         self.policy = policy
@@ -282,7 +284,8 @@ class _RepoIndex:
         for node in tree.body:
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    out[alias.asname or alias.name.split(".")[0]] = alias.name
+                    bound = alias.asname or alias.name.split(".")[0]
+                    out[bound] = alias.name if alias.asname else bound
             elif isinstance(node, ast.ImportFrom):
                 if node.level:
                     base = package.split(".") if package else []
@@ -373,6 +376,105 @@ class _RepoIndex:
                 if found:
                     return found
         return None
+
+    def pure_cycle(self, ref):
+        """Find a recursive edge even when the purity proof bypasses inlining.
+
+        Purity proves freedom from database effects coinductively. Such a cycle
+        can still block a later operation. Cache reachability of that edge, never
+        an effect summary computed by cutting the cycle.
+        """
+        def callees(module, fn, owner):
+            ctx = self.purity.ctx_for(module, fn, owner)
+            pending = list(fn.body)
+            while pending:
+                node = pending.pop()
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(node, ast.Call):
+                    yield from self.purity.dispatch_targets(ctx, node) or ()
+                pending.extend(ast.iter_child_nodes(node))
+
+        if ref.node not in self.pure_cycles:
+            stack = [(ref.node, callees(ref.module, ref.node, ref.owner_class))]
+            active = {ref.node}
+            while stack:
+                fn, calls = stack[-1]
+                target = next(calls, None)
+                if target is None:
+                    self.pure_cycles[fn] = None
+                    active.remove(fn)
+                    stack.pop()
+                    continue
+                module, node, owner = target
+                if node in active:
+                    cycle = ".".join(filter(None, (module, owner, node.name)))
+                elif node in self.pure_cycles:
+                    cycle = self.pure_cycles[node]
+                else:
+                    active.add(node)
+                    stack.append((node, callees(*target)))
+                    continue
+                if cycle:
+                    self.pure_cycles.update(dict.fromkeys(active, cycle))
+                    break
+        return self.pure_cycles[ref.node]
+
+    def may_return_query(self, ref):
+        """Can a returned value originate in a statement constructor?
+
+        The full analysis probes this before classifying an ordinary helper call.
+        Follow all return expressions, local assignments, and possible forwarding
+        calls without path restrictions. Only a lack of possible sources rules
+        out a builder, so even cyclic forwarding needs no depth-limited summary.
+        """
+        pending = [(ref.module, ref.node, ref.owner_class)]
+        visited = set()
+        while pending:
+            module, fn, owner = pending.pop()
+            if fn in visited:
+                continue
+            visited.add(fn)
+            if fn in self.query_candidates:
+                if self.query_candidates[fn]:
+                    break
+                continue
+            if not falls_only_by_return(fn):
+                continue
+            assignments = {}
+            values = []
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Return):
+                    values.append(node.value)
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        if isinstance(target, ast.Name):
+                            assignments.setdefault(target.id, []).append(node.value)
+            ctx = self.purity.ctx_for(module, fn, owner)
+            names = set()
+            while values:
+                expr = values.pop()
+                if isinstance(expr, ast.Await):
+                    expr = expr.value
+                if isinstance(expr, ast.Name) and expr.id not in names:
+                    names.add(expr.id)
+                    values.extend(assignments.get(expr.id, ()))
+                if isinstance(expr, ast.Call):
+                    f = expr.func
+                    if ((isinstance(f, ast.Name) and f.id in {"select", "update", "delete"})
+                            or (isinstance(f, ast.Attribute) and f.attr == "query")):
+                        self.query_candidates[ref.node] = True
+                        return True
+                    if isinstance(f, ast.Attribute):
+                        values.append(f.value)  # a method can refine an existing statement
+                    pending.extend(self.purity.dispatch_targets(ctx, expr) or ())
+        else:
+            # Exhausted the reachable graph without finding a query constructor.
+            self.query_candidates.update(dict.fromkeys(visited, False))
+            return False
+        self.query_candidates[ref.node] = True
+        return True
 
     def annotation_type(self, module: str, node: ast.AST | None, seen=None) -> str | None:
         if node is None:
@@ -540,6 +642,68 @@ class _HelperAnalysis:
     uses_assumed_guard: bool = False
     # Origin (provenance module) of the value every non-None return path hands back.
     returned_origin: object = None
+    visited_functions: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class _DepAnalysis:
+    effects: tuple
+    opaque: tuple
+    unmodeled_checks: tuple
+    assumptions: dict
+    uses_assumed_guard: bool
+    returned_row: dict | None
+    returned_origin: object
+    principal_effect_ids: frozenset
+    principal_dep_effect_ids: frozenset
+    has_principal: bool
+    forwards_principal: bool
+    header_only: bool
+    lookup_identity: bool
+    depth_extended: bool
+    visited_functions: frozenset[str]
+
+
+def _origin_effect_ids(origin):
+    if origin and origin[0] in ("caller", "callers"):
+        yield from origin[1]
+    elif origin and origin[0] == "struct":
+        for _, value in origin[2]:
+            yield from _origin_effect_ids(value)
+
+
+def _effect_key(effect, site):
+    return (effect.kind, effect.resource, effect.origin, effect.assumed_from, site,
+            repr(effect.selector), tuple(map(repr, effect.guards)),
+            repr(getattr(effect, "_key_origin", None)), getattr(effect, "_credential_lookup_fn", None))
+
+
+def _opaque_key(o, site):
+    return o.call, o.reason, o.may_block, o.may_have_effects, o.target, o.origin, site
+
+
+def _check_key(check, site, file):
+    return check.expression, check.origin or f"{file}:{check.line}", check.oracle_target, site
+
+
+def _returned_ids(row, origin):
+    ids = set(_origin_effect_ids(origin))
+    if row and row.get("effect_id") is not None:
+        ids.add(row["effect_id"])
+    return ids
+
+
+def _unique(records, key, protected=()):
+    # An independently guardable read must have its own representative, even
+    # when its current proof obligation matches an unreferenced sibling.
+    seen = set()
+    for record in records:
+        if getattr(record, "_analysis_id", None) not in protected:
+            identity = key(record)
+            if identity in seen:
+                continue
+            seen.add(identity)
+        yield record
 
 
 @dataclass
@@ -705,6 +869,9 @@ class _FunctionAnalyzer:
         self.index = index
         self.module = module
         self.policy = policy
+        self.hit_depth_limit = False
+        self.hit_cycle = False
+        self.visited_functions = set()
         self.depth = depth
         self.call_stack = set(call_stack or ())
         self.helper_mode = helper_mode
@@ -781,6 +948,9 @@ class _FunctionAnalyzer:
         self._awaited_calls = {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Await)}
         self._try_throw_collectors: list[list[_AnalysisState]] = []
         self._next_effect_id = 0
+        self._merged_effect_keys = set()
+        self._opaque_keys = set()
+        self._merged_check_keys = set()
         # Totality ledger: ids of ast.Call / store-target nodes that were positively
         # modeled.  Every other call in the body is classified by the final sweep.
         self._visited: set[int] = set()
@@ -859,6 +1029,22 @@ class _FunctionAnalyzer:
                 r["read_emitted"] = True
         self._sync_row_effects()
         self._sync_guarded_return()
+        self._deduplicate_summary()
+
+    def _deduplicate_summary(self):
+        # Compact at the end of every merge batch, after row guard updates.
+        # During analysis even a suspended branch can still reference an effect.
+        protected = self._principal_effect_ids | self._principal_dep_effect_ids
+        protected.update(_returned_ids(self.returned_row, self.returned_origin))
+        protected.update(row.get("effect_id") for row in self.rows.values())
+
+        def site(record):
+            return None if self.helper_mode else record.helper_site
+
+        self.ep.effects = list(_unique(self.ep.effects, lambda e: _effect_key(e, site(e)), protected))
+        self.ep.opaque = list(_unique(self.ep.opaque, lambda o: _opaque_key(o, site(o))))
+        self.ep.unmodeled_checks = list(_unique(
+            self.ep.unmodeled_checks, lambda c: _check_key(c, site(c), self.ep.file)))
 
     def _sync_guarded_return(self):
         """Recover a checked row on a final load/deny/return path. Earlier returns
@@ -1014,6 +1200,27 @@ class _FunctionAnalyzer:
             return None
         decided = registry.decide(ctx, s.test, env)
         if decided is None:
+            qualified = ".".join(filter(None, (self.module, self.owner_class, self.fn.name)))
+            shape = registry.guarded_forward.get(qualified)
+            if shape and shape[3] is s and isinstance(s.body[-1], ast.Raise):
+                var = shape[4]
+                if var in env and not registry._raise_guard_free(ctx, s, var, env[var][1]):
+                    # The ordinary call sweep cannot see all implicit calls
+                    # (e.g. descriptor lookup inside an otherwise pure helper).
+                    self._opaque(ast.unparse(s.test), "unresolved_guard_effects", s.lineno)
+            # An undecided test still evaluates property getters on the stored
+            # instance. Use its observed class to follow the implicit call.
+            for attr in (n for n in ast.walk(s.test) if isinstance(n, ast.Attribute)):
+                receiver = _dotted(attr.value)
+                if receiver not in env:
+                    continue
+                cls = env[receiver][1]
+                kind, getter = registry.guard_member(cls, attr.attr)
+                if kind == "property":
+                    call = ast.copy_location(ast.Call(func=attr, args=[], keywords=[]), attr)
+                    self._analyze_repo_helper(getter, "_ret", call, attr.lineno, True, propagate_guards=False)
+                elif kind == "unknown":
+                    self._opaque(ast.unparse(attr), "unresolved_descriptor", attr.lineno)
             return None
         from .registry import prune_note
         ref = _FunctionRef(self.module, self.fn, self.ep.file, self.owner_class)
@@ -1057,12 +1264,14 @@ class _FunctionAnalyzer:
                 node=None, target: str | None = None):
         """Record an unmodeled operation.  `node` (the call) or `target` says what an
         assumption would have to name to cover it; `keyhole worklist` groups by that."""
-        if any(o.call == call and o.reason == reason and o.line == line for o in self.ep.opaque):
-            return
         origin = f"{self.ep.file}:{getattr(node, 'lineno', line)}"
         if node is not None and self.index is not None:
             target = target or self.index.purity.call_target(self._pctx(), node)
-        self.ep.opaque.append(air.Opaque(call, reason, line, block, effects, target, origin))
+        opaque = air.Opaque(call, reason, line, block, effects, target, origin)
+        key = _opaque_key(opaque, None)
+        if key not in self._opaque_keys:
+            self._opaque_keys.add(key)
+            self.ep.opaque.append(opaque)
 
     def _kill(self, name: str):
         """Forget everything tracked about a local that was rebound to something unknown."""
@@ -1276,6 +1485,8 @@ class _FunctionAnalyzer:
                     if not free:
                         name = _dotted(node.func) or ast.unparse(node.func)[:80]
                         self._opaque(f"{name}(...)", "unvisited_call", node.lineno, node=node)
+                    else:
+                        self._note_pure_cycle(self._strict_ref(node)[0], node.lineno)
                     self._assume_declared(deps)
                 elif (isinstance(node, (ast.Attribute, ast.Subscript))
                         and isinstance(node.ctx, (ast.Store, ast.Del))):
@@ -1517,6 +1728,25 @@ class _FunctionAnalyzer:
             self.depth_extended = True
             return False
         return True
+
+    def _cut_call(self, qualified):
+        self.visited_functions.add(qualified)
+        if qualified in self.call_stack:
+            self.hit_cycle = True
+            return True
+        if self._depth_exhausted():
+            self.hit_depth_limit = True
+            return True
+        return False
+
+    def _note_pure_cycle(self, ref, line):
+        if ref is not None and (cycle := self.index.pure_cycle(ref)):
+            self.hit_cycle = True
+            self._opaque(f"{cycle}(...)", "recursion_or_depth_limit", line, effects=False, target=cycle)
+
+    def _inherit_limits(self, child):
+        self.hit_cycle |= child.hit_cycle
+        self.hit_depth_limit |= child.hit_depth_limit
 
     def _config_index(self):
         if self.index is None:
@@ -1873,31 +2103,55 @@ class _FunctionAnalyzer:
         joined = prov.join_all(self.return_origins) if self.return_origins else None
         self.returned_origin = None if joined == prov.NONE else joined
 
-    def _security_scheme(self, dep_module, dep, param) -> bool:
-        """`dep` names a module-level fastapi.security credential extractor (or an
-        instance of a repository subclass of one).  As for `_required_api_key_source`, a
-        query-string extractor counts only for a parameter named as a credential."""
+    def _callable_dependency(self, module, dep):
+        """Identify the implementation invoked on a uniquely bound module instance."""
         purity = self.index.purity
-        target = self.index.resolve_name(dep_module, dep)
-        factory = self.index.aliases.get(target)
+        # dep is a dotted AST name, possibly the unknown-target sentinel.
+        if not all(part.isidentifier() for part in dep.split(".")):
+            return None
+        binding = purity.identity(purity.module_ctx(module), ast.parse(dep, mode="eval").body)
+        if not binding or binding[0] != "global" or not purity._unique(binding[1]):
+            return None
+        owner, _, leaf = binding[1].rpartition(".")
+        factory, _ = purity.module_globals[owner, leaf]
         if not isinstance(factory, ast.Call):
-            return False
-        module = target.rpartition(".")[0]
-        ident = purity.identity(purity.module_ctx(module), factory.func)
-        seen = set()
-        while ident and ident not in seen:
-            seen.add(ident)
-            if ident[0] == "ext":
-                if ident[1].endswith("APIKeyQuery") and param not in CREDENTIAL_FIELDS:
-                    return False
-                return ident[1] in prov.SECURITY_SCHEMES
-            if ident[0] != "class":
-                return False
-            parents = [b for b in purity.bases.get(ident[1], []) if b is not None]
-            if len(parents) != 1:
-                return False
-            ident = parents[0]
-        return False
+            return None
+        cls = purity.identity(purity.module_ctx(owner), factory.func)
+        if not cls or cls[0] not in {"class", "ext"}:
+            return None
+        if cls[0] == "ext":
+            return cls if cls[1] in prov.SECURITY_SCHEMES else None
+
+        mro = purity._mro(cls[1], include_external=True)
+        if not mro:
+            return None
+        for name in mro:
+            if name in purity.class_defs:
+                _, node = purity.class_defs[name]
+                if node.decorator_list or node.keywords or purity._methods(name, "__new__"):
+                    return None
+        for name in mro:
+            if name == "object":
+                continue
+            if name not in purity.class_defs:
+                return ("ext", name) if name in prov.SECURITY_SCHEMES else None
+            _, node = purity.class_defs[name]
+            methods = purity._methods(name, "__call__")
+            for stmt in node.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if stmt.name == "__call__" and stmt not in methods:
+                        return None
+                elif any(
+                    (isinstance(n, ast.Name) and n.id == "__call__" and not isinstance(n.ctx, ast.Load))
+                    or (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                                       ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name == "__call__")
+                    or (isinstance(n, ast.alias) and (n.asname or n.name) == "__call__")
+                    for n in ast.walk(stmt)
+                ):
+                    return None
+            if methods:
+                return ("func", f"{name}.__call__") if len(methods) == 1 else None
+        return None
 
     # ---------- signature: principal, db, params ----------
     def _signature(self):
@@ -1919,8 +2173,10 @@ class _FunctionAnalyzer:
                 dep_module = self.index.annotation_dependency_module(
                     self.module, arg.annotation) or self.module
             policy_dep = self.policy and dep in self.policy.principal_dependencies
-            if (dep and dep != "?" and self.index is not None and self.analyze_dependencies
-                    and self._security_scheme(dep_module, dep, arg.arg)):
+            implementation = (self._callable_dependency(dep_module, dep)
+                              if dep and self.index and self.analyze_dependencies else None)
+            if (implementation and implementation[0] == "ext" and
+                    (not implementation[1].endswith(".APIKeyQuery") or arg.arg in CREDENTIAL_FIELDS)):
                 # FastAPI fills it from the request's credential (header, query, cookie).
                 self.secret_params.add(arg.arg)
             if dep and self.index is not None and self.index.assumptions:
@@ -1937,6 +2193,7 @@ class _FunctionAnalyzer:
             if dep and self.index and self.ep.method == "DEPENDENCY":
                 source = self._required_api_key_source(arg, default, dep_module, dep)
                 if source:
+                    self._opaque(f"{dep}(...)", "security_scheme", self.fn.lineno, effects=False)
                     self.credential_params.add(arg.arg)
                     self.ep.params[arg.arg] = air.Param(arg.arg, source, "str")
                     continue
@@ -1976,6 +2233,8 @@ class _FunctionAnalyzer:
                         self.principal_dependencies.append((arg.arg, dep, dep_module))
                 elif any(k in low for k in ("db", "session")):
                     self.db_vars.add(arg.arg)
+                    if implementation:
+                        self.dependency_params.append((arg.arg, dep, dep_module))
                 else:
                     # A dependency that may load and authorize a resource (the dominant
                     # FastAPI idiom, e.g. `flow: Flow = Depends(get_flow)`). Analyze its
@@ -2263,7 +2522,7 @@ class _FunctionAnalyzer:
         awaited = isinstance(call, ast.Await)
         if awaited:
             call = call.value
-        if (not isinstance(call, ast.Call) or self.depth + len(enclosing) >= MAX_HELPER_DEPTH
+        if (not isinstance(call, ast.Call)
                 or any(isinstance(arg, ast.Starred) for arg in call.args)
                 or any(kw.arg is None for kw in call.keywords)):
             return None
@@ -2277,9 +2536,16 @@ class _FunctionAnalyzer:
         purity = self.index.purity
         if (fn.decorator_list or not purity._decorators_ok(ref.module, fn, ref.owner_class)
                 or awaited != isinstance(fn, ast.AsyncFunctionDef)
-                or f"{ref.module}.{fn.name}" in self.call_stack.union(enclosing)
                 or fn.args.vararg or fn.args.kwarg
                 or len(call.args) > len(fn.args.posonlyargs) + len(fn.args.args)):
+            return None
+        qualified = f"{ref.module}.{fn.name}"
+        self.visited_functions.add(qualified)
+        if qualified in self.call_stack or qualified in enclosing:
+            self.hit_cycle = True
+            return None
+        if self.depth + len(enclosing) >= MAX_HELPER_DEPTH:
+            self.hit_depth_limit = True
             return None
         return ref
 
@@ -3185,9 +3451,9 @@ class _FunctionAnalyzer:
             self.values[target.id] = value_term
             return
         if isinstance(value, ast.Call):
-            before = (len(self.ep.effects), len(self.ep.opaque), len(self.rows))
+            before = (self._next_effect_id, len(self.ep.opaque), len(self.rows))
             returned_models = self._helper(target.id, value, line)
-            after = (len(self.ep.effects), len(self.ep.opaque), len(self.rows))
+            after = (self._next_effect_id, len(self.ep.opaque), len(self.rows))
             if (before == after and not self._ignored_call(_dotted(value.func))
                     and not self._known_value_call(value)):
                 self.unresolved_values[target.id] = (
@@ -3607,7 +3873,7 @@ class _FunctionAnalyzer:
 
     def _analyze_repo_helper(self, ref, var, call, line, skip_first=False, *, propagate_guards=True):
         qualified = ".".join(x for x in (ref.module, ref.owner_class, ref.node.name) if x)
-        if qualified in self.call_stack or self._depth_exhausted():
+        if self._cut_call(qualified):
             self._opaque(f"{qualified}(...)", "recursion_or_depth_limit", line, target=qualified)
             return frozenset()
         analysis, bound = self._helper_analysis(ref, call, skip_first)
@@ -3632,8 +3898,10 @@ class _FunctionAnalyzer:
         ref, bound_method = self._strict_ref(call)
         if ref is None or not self.index.purity._decorators_ok(ref.module, ref.node, ref.owner_class):
             return None
+        if not self.index.may_return_query(ref):
+            return None
         qualified = ".".join(x for x in (ref.module, ref.owner_class, ref.node.name) if x)
-        if qualified in self.call_stack or self._depth_exhausted():
+        if self._cut_call(qualified):
             return None
         analysis, bound = self._helper_analysis(ref, call, bound_method)
         if analysis.returned_query is None:
@@ -3661,7 +3929,6 @@ class _FunctionAnalyzer:
             # parameters must not be instantiated from (possibly shifted) arguments.
             bound = {}
         roles = []
-        has_row_arg = False
         for name, actual in bound.items():
             role = "value"
             if isinstance(actual, ast.Name) and actual.id in self.db_vars:
@@ -3670,7 +3937,6 @@ class _FunctionAnalyzer:
                 role = "principal"
             elif isinstance(actual, ast.Name) and actual.id in self.rows:
                 role = f"row:{self.rows[actual.id]['model']}"
-                has_row_arg = True
             elif isinstance(actual, ast.Name) and self._model_of(actual):
                 # the helper is parametric in the model: `fetch(session, Flow, ...)`
                 role = (f"column:{self.column_aliases[actual.id][0]}.{self.column_aliases[actual.id][1]}"
@@ -3684,12 +3950,14 @@ class _FunctionAnalyzer:
         # arguments, of the state each row is seeded with (model, selector, guards).
         seeds = tuple(sorted(
             (name, repr((self.rows[bound[name].id]["model"], self.rows[bound[name].id]["selector"],
-                         self.rows[bound[name].id]["guards"])))
+                         self.rows[bound[name].id]["guards"], self.rows[bound[name].id].get("assumed_from"),
+                         self.rows[bound[name].id]["line"])))
             for name, role in roles if role.startswith("row:")))
-        cache_key = (qualified, tuple(sorted(roles)), skip_first, seeds, self.principal_chain)
+        # A complete shallow summary may still exceed a deeper caller's remaining budget.
+        cache_key = (qualified, tuple(sorted(roles)), skip_first, seeds, self.principal_chain, self.depth)
         analysis = self.index.summary_cache.get(cache_key)
 
-        if analysis is None:
+        if analysis is None or not analysis.visited_functions.isdisjoint(self.call_stack):
             child = _FunctionAnalyzer(
                 ref.node, self.models, self.summaries, ref.file, "HELPER", qualified,
                 index=self.index, module=ref.module, policy=self.policy,
@@ -3736,19 +4004,20 @@ class _FunctionAnalyzer:
                 if added:
                     row_guards[name] = added
             analysis = _HelperAnalysis(
-                copy.deepcopy(child.ep.effects), copy.deepcopy(child.ep.opaque),
-                copy.deepcopy(child.ep.unmodeled_checks), copy.deepcopy(child.returned_row),
-                copy.deepcopy(row_guards), dict(child.ep.assumptions),
-                copy.deepcopy(child.returned_query), frozenset(child.returned_models), child.ep.uses_assumed_guard,
-                child.returned_origin,
+                child.ep.effects, child.ep.opaque, child.ep.unmodeled_checks, child.returned_row,
+                row_guards, dict(child.ep.assumptions),
+                child.returned_query, frozenset(child.returned_models), child.ep.uses_assumed_guard,
+                child.returned_origin, frozenset(child.visited_functions),
             )
             if child.depth_extended:
-                analysis.assumptions = dict(analysis.assumptions)
                 analysis.assumptions.setdefault(
                     "depth:principal-chain",
                     f"helpers below a principal dependency analyzed beyond depth {MAX_HELPER_DEPTH} "
                     f"(up to {MAX_HELPER_DEPTH + PRINCIPAL_CHAIN_EXTRA_DEPTH})")
-            self.index.summary_cache[cache_key] = copy.deepcopy(analysis)
+            self._inherit_limits(child)
+            if not child.hit_cycle and not child.hit_depth_limit:
+                self.index.summary_cache[cache_key] = analysis
+        self.visited_functions.update(analysis.visited_functions)
         return analysis, bound
 
     def _site_read_scope(self, call):
@@ -3769,13 +4038,41 @@ class _FunctionAnalyzer:
                 return None
         return entry
 
+    def _append_summary_effect(self, effect, referenced):
+        effect._analysis_id = self._next_effect_id
+        self._next_effect_id += 1
+        if not referenced:
+            # Only compare with other unreferenced copies. A later row guard
+            # may strengthen any referenced read independently.
+            key = _effect_key(effect, effect.helper_site)
+            if key in self._merged_effect_keys:
+                return
+            self._merged_effect_keys.add(key)
+        self.ep.effects.append(effect)
+
+    def _merge_summary_notes(self, opaques, checks, line, symbol, site, source_file):
+        for opaque in opaques:
+            key = _opaque_key(opaque, site)
+            if key not in self._opaque_keys:
+                self._opaque_keys.add(key)
+                self.ep.opaque.append(air.Opaque(
+                    opaque.call, opaque.reason, line, opaque.may_block, opaque.may_have_effects,
+                    opaque.target, opaque.origin, (*opaque.via, symbol) if symbol else opaque.via, site))
+        for check in checks:
+            key = _check_key(check, site, source_file)
+            if key not in self._merged_check_keys:
+                self._merged_check_keys.add(key)
+                self.ep.unmodeled_checks.append(air.UnmodeledCheck(
+                    check.expression, line, check.origin or f"{source_file}:{check.line}", site,
+                    check.oracle_target))
+
     def _apply_helper_analysis(self, analysis, bound, var, line, symbol, call, source_file,
                                *, propagate_guards=False):
         site = self._call_site(call)
         self.ep.helper_sites.add(site)
-        copied_effects = []
         effect_by_child_id = {}
         scope = self._site_read_scope(call) if analysis.effects else None
+        referenced = _returned_ids(analysis.returned_row, analysis.returned_origin)
         for effect in analysis.effects:
             child_id = getattr(effect, "_analysis_id", None)
             copied = copy.deepcopy(effect)
@@ -3794,20 +4091,10 @@ class _FunctionAnalyzer:
             copied.assumed_from = copied.assumed_from or self.global_assumed_from
             copied.line = line
             copied.helper_site = site
-            copied._analysis_id = self._next_effect_id
-            self._next_effect_id += 1
-            self.ep.effects.append(copied)
-            copied_effects.append(copied)
+            self._append_summary_effect(copied, child_id in referenced)
             if child_id is not None:
                 effect_by_child_id[child_id] = copied
-        for opaque in analysis.opaque:
-            self.ep.opaque.append(air.Opaque(
-                opaque.call, opaque.reason, line, opaque.may_block, opaque.may_have_effects,
-                opaque.target, opaque.origin, (*opaque.via, symbol) if symbol else opaque.via, site))
-        for check in analysis.unmodeled_checks:
-            self.ep.unmodeled_checks.append(air.UnmodeledCheck(
-                check.expression, line, check.origin or f"{source_file}:{check.line}", site,
-                check.oracle_target))
+        self._merge_summary_notes(analysis.opaque, analysis.unmodeled_checks, line, symbol, site, source_file)
         self.ep.uses_assumed_guard |= analysis.uses_assumed_guard
         for key, reason in analysis.assumptions.items():
             self._assume(key, reason)  # whatever the helper's model assumed, the caller assumes
@@ -3902,6 +4189,13 @@ class _FunctionAnalyzer:
         ref = self.index.functions.get(qualified_dep)
         if ref is not None and ref.owner_class is not None:
             ref = None
+        if ref is None:
+            implementation = self._callable_dependency(dep_module or self.module, dep_name)
+            if implementation and implementation[0] == "ext":
+                self._opaque(f"{dep_name}(...)", "security_scheme", line, effects=False)
+                return
+            if implementation:
+                ref = self.index.functions.get(implementation[1])
         trusted = bool(as_principal and self.policy and
                        dep_name.split(".")[-1] in self.policy.principal_dependencies)
         declared = self._dependency_declaration(dep_name, qualified_dep, ref)
@@ -3922,7 +4216,7 @@ class _FunctionAnalyzer:
         if not self.index.purity._decorators_ok(ref.module, ref.node, ref.owner_class):
             self._opaque(f"{qualified}(...)", "decorated_helper", line)
             return
-        if qualified in self.call_stack or self._depth_exhausted():
+        if self._cut_call(qualified):
             self._opaque(f"{qualified}(...)", "recursion_or_depth_limit", line)
             return
         # A dependency's own sub-dependencies run too, and they are parameters, not calls
@@ -3937,20 +4231,15 @@ class _FunctionAnalyzer:
             free, deps = self.index.purity.function_free_deps(ref.module, ref.node, ref.owner_class)
             if free:
                 self._assume_declared(deps)
+                self._note_pure_cycle(ref, line)
                 return  # unable to touch the database (given `deps`, if any)
 
-        child = _FunctionAnalyzer(
-            ref.node, self.models, self.summaries, ref.file, "DEPENDENCY", qualified,
-            index=self.index, module=ref.module, policy=self.policy,
-            depth=self.depth + 1, call_stack=self.call_stack | {qualified}, helper_mode=True,
-        )
-        child.principal_chain = self.principal_chain or as_principal
-        child.owner_class = ref.owner_class
-        if ref.owner_class:
-            child.db_vars.update({"self.session", "self.db"})
-        child._signature()
-        child._analyze_body()
-        if child.depth_extended:
+        dep_key = (qualified, as_principal, typed_resource, self.principal_chain, trusted, self.depth)
+        dep = self.index.dep_cache.get(dep_key)
+        if dep is None or not dep.visited_functions.isdisjoint(self.call_stack):
+            dep = self._dependency_summary(ref, qualified, as_principal, trusted, dep_key)
+        self.visited_functions.update(dep.visited_functions)
+        if dep.depth_extended:
             self._assume("depth:principal-chain",
                          f"helpers below a principal dependency analyzed beyond depth {MAX_HELPER_DEPTH} "
                          f"(up to {MAX_HELPER_DEPTH + PRINCIPAL_CHAIN_EXTRA_DEPTH})")
@@ -3960,10 +4249,10 @@ class _FunctionAnalyzer:
             bind_row = False
             # Work the child's own principal dependency did (authenticating the caller)
             # is not access the child performs on the caller's behalf.
-            own_effects = [e for e in child.ep.effects
-                           if getattr(e, "_analysis_id", None) not in child._principal_effect_ids
-                           and getattr(e, "_analysis_id", None) not in child._principal_dep_effect_ids]
-            if not trusted and own_effects and child.principal is not None:
+            own_effects = [e for e in dep.effects
+                           if getattr(e, "_analysis_id", None) not in dep.principal_effect_ids
+                           and getattr(e, "_analysis_id", None) not in dep.principal_dep_effect_ids]
+            if not trusted and own_effects and dep.has_principal:
                 # Beyond fetching its own caller it touches data on that caller's
                 # behalf: this is a resource loader, not the caller.
                 bind_row = True
@@ -3972,18 +4261,18 @@ class _FunctionAnalyzer:
                     self.ep.principal_binding = None
                     self.ep.principal_via = "none"
 
-        returned = child.returned_row
+        returned = dep.returned_row
         id_map = {}
-        for effect in child.ep.effects:
+        referenced = (_returned_ids(returned, dep.returned_origin)
+                      | dep.principal_effect_ids | dep.principal_dep_effect_ids)
+        for effect in dep.effects:
             child_id = getattr(effect, "_analysis_id", None)
             copied = copy.deepcopy(effect)
             copied.guards = [*self.global_guards, *copied.guards]
             copied.assumed_from = copied.assumed_from or self.global_assumed_from
             copied.line = line
             copied.helper_site = None
-            copied._analysis_id = self._next_effect_id
-            self._next_effect_id += 1
-            self.ep.effects.append(copied)
+            self._append_summary_effect(copied, as_principal or child_id in referenced)
             if as_principal:
                 self._principal_dep_effect_ids.add(copied._analysis_id)
             if child_id is not None:
@@ -3993,21 +4282,14 @@ class _FunctionAnalyzer:
         # operations above, even those that use a request parameter inside auth.
         # A provider with other inputs may pass an attacker-chosen object to an
         # opaque call. Even an explicit principal contract cannot scope that read.
-        trusted_internals = (trusted and all(p.source == "header" for p in child.ep.params.values())
-                             and not child.body_vars and not child.dependency_params
-                             and not child.principal_dependencies)
-        if trusted_internals and child.ep.opaque:
+        trusted_internals = trusted and dep.header_only
+        if trusted_internals and dep.opaque:
             self._assume(f"ignore:principal-internals:{qualified}",
                          f"policy trusts opaque authentication internals of {qualified}")
-        for opaque in ([] if trusted_internals else child.ep.opaque):
-            self.ep.opaque.append(air.Opaque(
-                opaque.call, opaque.reason, line, opaque.may_block, opaque.may_have_effects,
-                opaque.target, opaque.origin, (*opaque.via, qualified)))
-        for check in child.ep.unmodeled_checks:
-            self.ep.unmodeled_checks.append(air.UnmodeledCheck(
-                check.expression, line, check.origin or f"{ref.file}:{check.line}", oracle_target=check.oracle_target))
-        self.ep.uses_assumed_guard |= child.ep.uses_assumed_guard
-        for key, reason in child.ep.assumptions.items():
+        self._merge_summary_notes(() if trusted_internals else dep.opaque, dep.unmodeled_checks,
+                                  line, qualified, None, ref.file)
+        self.ep.uses_assumed_guard |= dep.uses_assumed_guard
+        for key, reason in dep.assumptions.items():
             self._assume(key, reason)
 
         id_attr = self.policy.id_attr if self.policy else "id"
@@ -4020,14 +4302,11 @@ class _FunctionAnalyzer:
             # A merged returned row keeps only one path's effect id; unless the
             # path-sensitive origin agrees that this single read is what every path
             # returns, that id says nothing about the other paths.
-            single = (returned is not None and child.returned_origin is not None
-                      and child.returned_origin[0] == "caller"
-                      and child.returned_origin[1] == frozenset({returned["effect_id"]}))
+            single = (returned is not None and dep.returned_origin is not None
+                      and dep.returned_origin[0] == "caller"
+                      and dep.returned_origin[1] == frozenset({returned["effect_id"]}))
             if own_read is not None and own_read.kind == "read" and single:
-                verified_lookup = (getattr(own_read, "_credential_lookup_fn", None) == id(child.fn)
-                                   and child._returns_lookup_immediately(returned))
-                if verified_lookup or child._assumes_returned_identity(own_read.selector, id_attr, trusted,
-                                                                       getattr(own_read, "_key_origin", None)):
+                if dep.lookup_identity:
                     candidates.add(returned["effect_id"])
                     if not trusted:
                         own_read.assumed_from = f"principal dependency {dep_name} (matched by name)"
@@ -4037,12 +4316,9 @@ class _FunctionAnalyzer:
             # A wrapper may reject the authenticated user (e.g. if inactive)
             # before forwarding it. Every successful return must forward that
             # same binding for its identity to reach the endpoint.
-            returns = [node for node in ast.walk(child.fn) if isinstance(node, ast.Return)]
-            if (child.principal and not child.principal_rebound and returns
-                    and all(isinstance(node.value, ast.Name) and node.value.id == child.principal
-                            for node in returns)):
-                candidates.update(child._principal_effect_ids)
-            candidates.update(self._caller_return_candidates(child, dep_name, id_map))
+            if dep.forwards_principal:
+                candidates.update(dep.principal_effect_ids)
+            candidates.update(self._caller_return_candidates(dep, dep_name, id_map))
             for child_id in candidates:
                 copied = id_map[child_id]
                 self._principal_effect_ids.add(copied._analysis_id)
@@ -4053,7 +4329,7 @@ class _FunctionAnalyzer:
         # A resource loader has its own authentication dependency. Its caller
         # binding scopes that dependency's read even though the loader returns
         # a resource row; the resource read still needs its own ownership check.
-        for child_id in child._principal_effect_ids:
+        for child_id in dep.principal_effect_ids:
             id_map[child_id].guards.append(identity)
         if returned is not None:
             # Bind the returned row to ITS OWN read effect (via the child effect id),
@@ -4068,20 +4344,20 @@ class _FunctionAnalyzer:
             row["effect_id"] = getattr(copied_read, "_analysis_id", None)
             self.rows[var] = row
 
-    def _caller_return_candidates(self, child, dep_name, id_map) -> set:
+    def _caller_return_candidates(self, dep, dep_name, id_map) -> set:
         """Path-sensitive caller identity of a principal dependency: every non-None,
         non-raising return path of `child` hands back either a row read by a credential-
         or configuration-keyed lookup (key never a request parameter), a DTO copy of one,
         or the principal the child was itself given.  Then those reads, and the
         child's own principal reads when it forwards its principal, fetched the caller."""
-        origin = child.returned_origin
+        origin = dep.returned_origin
         if not prov.is_caller(origin):
             return set()
         eids = set(origin[1])
         if origin[2]:
-            if not child._principal_effect_ids and not eids:
+            if not dep.principal_effect_ids and not eids:
                 return set()
-            eids |= child._principal_effect_ids
+            eids |= dep.principal_effect_ids
         reads = [id_map.get(eid) for eid in eids]
         if any(e is None or e.kind != "read" for e in reads) or len({e.resource for e in reads}) > 1:
             return set()
@@ -4095,6 +4371,48 @@ class _FunctionAnalyzer:
                          f"credential- or configuration-keyed lookup (or the principal it was given); "
                          f"those reads are taken to fetch the caller")
         return eids
+
+    def _dependency_summary(self, ref, qualified, as_principal, trusted, dep_key):
+        child = _FunctionAnalyzer(
+            ref.node, self.models, self.summaries, ref.file, "DEPENDENCY", qualified,
+            index=self.index, module=ref.module, policy=self.policy,
+            depth=self.depth + 1, call_stack=self.call_stack | {qualified}, helper_mode=True,
+        )
+        child.principal_chain = self.principal_chain or as_principal
+        child.owner_class = ref.owner_class
+        if ref.owner_class:
+            child.db_vars.update({"self.session", "self.db"})
+        child._signature()
+        child._analyze_body()
+        self._inherit_limits(child)
+        returned = child.returned_row
+        lookup_identity = False
+        returns = [node for node in ast.walk(ref.node) if isinstance(node, ast.Return)]
+        if as_principal and returned:
+            read = next((e for e in child.ep.effects if e._analysis_id == returned.get("effect_id")), None)
+            if read is not None and read.kind == "read":
+                lookup_identity = (
+                    getattr(read, "_credential_lookup_fn", None) == id(ref.node)
+                    and child._returns_lookup_immediately(returned)
+                    or child._assumes_returned_identity(read.selector, self.policy.id_attr if self.policy else "id",
+                                                        trusted, getattr(read, "_key_origin", None)))
+        dep = _DepAnalysis(
+            effects=tuple(child.ep.effects), opaque=tuple(child.ep.opaque),
+            unmodeled_checks=tuple(child.ep.unmodeled_checks), assumptions=dict(child.ep.assumptions),
+            uses_assumed_guard=child.ep.uses_assumed_guard, returned_row=returned,
+            returned_origin=child.returned_origin, principal_effect_ids=frozenset(child._principal_effect_ids),
+            principal_dep_effect_ids=frozenset(child._principal_dep_effect_ids),
+            has_principal=child.principal is not None,
+            forwards_principal=bool(child.principal and not child.principal_rebound and returns
+                                    and all(isinstance(r.value, ast.Name) and r.value.id == child.principal
+                                            for r in returns)),
+            header_only=(all(p.source == "header" for p in child.ep.params.values())
+                         and not child.body_vars and not child.dependency_params and not child.principal_dependencies),
+            depth_extended=child.depth_extended, lookup_identity=lookup_identity,
+            visited_functions=frozenset(child.visited_functions))
+        if not child.hit_depth_limit and not child.hit_cycle:
+            self.index.dep_cache[dep_key] = dep
+        return dep
 
     def _assumes_returned_identity(self, selector, id_attr, trusted, key_origin=None):
         # A credential equality identifies the principal under the provider
@@ -4585,19 +4903,44 @@ class _FunctionAnalyzer:
             return self._analyze_repo_helper(ref, var, call, line, bound_method,
                                              propagate_guards=propagate)
         if free:
-            if (ref is not None and var != "_ret" and not self._depth_exhausted()
+            self._note_pure_cycle(ref, line)
+            if (ref is not None and var != "_ret"
                     and self.index.purity._decorators_ok(ref.module, ref.node, ref.owner_class)
                     and any(isinstance(v, ast.Name) and v.id == self.principal and not self.principal_rebound
                             for v in [*call.args, *(kw.value for kw in call.keywords)])):
                 # An effect-free helper handed the principal (`svc.check_active(user)`):
                 # only what it returns matters, e.g. that it forwards that principal.
                 qualified = ".".join(x for x in (ref.module, ref.owner_class, ref.node.name) if x)
-                if qualified not in self.call_stack:
+                if not self._cut_call(qualified):
                     analysis, bound = self._helper_analysis(ref, call, bound_method)
                     mapped = self._map_origin(analysis.returned_origin, bound, {})
                     if mapped is not None and mapped != prov.NONE:
                         self.origins[var] = mapped
             return  # proven unable to read or write a modeled table
+        # An impure constructor stays opaque for unmodeled construction hooks,
+        # but report concrete effects in its source-visible initialization too.
+        if self.index:
+            purity = self.index.purity
+            ident = purity.identity(self._pctx(), call.func)
+            if ident and ident[0] == "class":
+                cls = ident[1]
+                for method in ("__init__", "__post_init__"):
+                    for owner in purity._mro(cls) or ():
+                        hook = self.index.functions.get(f"{owner}.{method}")
+                        if hook is None:
+                            continue
+                        if method == "__post_init__":
+                            module, node = purity.class_defs[owner]
+                            if not any(purity.identity(purity.module_ctx(module),
+                                       dec.func if isinstance(dec, ast.Call) else dec) == ("ext", "dataclasses.dataclass")
+                                       for dec in node.decorator_list):
+                                break
+                        if not hook.node.decorator_list and not purity.function_free(
+                                hook.module, hook.node, hook.owner_class):
+                            actual = call if method == "__init__" else ast.copy_location(
+                                ast.Call(func=call.func, args=[], keywords=[]), call)
+                            self._analyze_repo_helper(hook, "_ret", actual, line, True, propagate_guards=False)
+                        break
         self._opaque(f"{display_name}(...)", "source_unavailable", line, node=call)
 
     def _update_row(self, var, line):
@@ -4686,6 +5029,7 @@ class _FunctionAnalyzer:
             kind, model, selector, guards, line,
             assumed_from or self.global_assumed_from,
         )
+        effect.origin = (self.ep.file, line)
         effect._analysis_id = self._next_effect_id
         self._next_effect_id += 1
         self.ep.effects.append(effect)

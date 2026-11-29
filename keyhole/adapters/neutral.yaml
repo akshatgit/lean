@@ -62,6 +62,7 @@ builtin_exception:
 qualified:
   provenance: manual
   calls:
+  - types.MappingProxyType
   - asyncio.CancelledError
   - asyncio.Event
   - asyncio.Lock
@@ -105,6 +106,20 @@ qualified:
   - fastapi.Query
   - fastapi.Response
   - fastapi.encoders.jsonable_encoder
+  - fastapi.security.APIKeyCookie
+  - fastapi.security.APIKeyHeader
+  - fastapi.security.APIKeyQuery
+  - fastapi.security.HTTPBearer
+  - fastapi.security.OAuth2AuthorizationCodeBearer
+  - fastapi.security.OAuth2PasswordBearer
+  - fastapi.security.api_key.APIKeyCookie
+  - fastapi.security.api_key.APIKeyHeader
+  - fastapi.security.api_key.APIKeyQuery
+  - fastapi.security.http.HTTPBearer
+  - fastapi.security.oauth2.OAuth2AuthorizationCodeBearer
+  - fastapi.security.oauth2.OAuth2PasswordBearer
+  - fastapi.security.utils.get_authorization_scheme_param
+  - fastapi_pagination.Params
   - http.HTTPStatus
   - itertools.batched
   - itertools.chain
@@ -118,6 +133,9 @@ qualified:
   - itertools.product
   - itertools.repeat
   - itertools.zip_longest
+  - jose.jwt.decode
+  - jwt.api_jwt.decode
+  - jwt.decode
   - logging.getLogger
   - pydantic.ConfigDict
   - pydantic.Field

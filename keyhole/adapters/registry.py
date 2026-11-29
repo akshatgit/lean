@@ -6,9 +6,10 @@ the static index, so a successful lookup carries a named configuration premise.
 """
 import ast
 from collections import defaultdict
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 
-from .purity import dotted
+from .purity import _Ctx, _is_exception_builtin, dotted
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,7 @@ class StartupInit:
     family: frozenset
     chain: tuple = ()
     pruned: tuple = ()    # branch decisions made under the premise (see Registry.decide)
+    lookup_only: bool = True  # no additional expression can raise into an enclosing handler
 
 
 # Statement kinds a forwarding wrapper may run before its forwarded return while the
@@ -91,28 +93,31 @@ def _truth(value):
         return True
     if kind == "str":
         return bool(value[1])
-    return None   # an instance may define __bool__/__len__; unknowns stay unknown
+    if kind == "inst":
+        # Even when a later boolean operand fixes the result, testing this
+        # operand can execute __bool__ or __len__ on the way there.
+        raise _Undecided
+    return None
 
 
 def guarded_forward_shape(fn):
-    """`[prefix] X = <call>; if <test>: return X; [anything]` at the top level of fn:
-    (index of the assignment, the call, the if statement, X), else None."""
+    """Find a single-call assignment whose stored value can reach the return."""
     if fn.decorator_list:
         return None
     body = fn.body
     for i, stmt in enumerate(body[:-1]):
-        nxt = body[i + 1]
-        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+        if any(isinstance(n, (ast.Return, ast.Raise)) for n in ast.walk(stmt)):
+            break
+        guard = body[i + 1]
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
                 and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Call)
-                and isinstance(nxt, ast.If) and not nxt.orelse and len(nxt.body) == 1
-                and isinstance(nxt.body[0], ast.Return)
-                and isinstance(nxt.body[0].value, ast.Name)
-                and nxt.body[0].value.id == stmt.targets[0].id):
-            if any(isinstance(n, ast.Return) for s in body[:i] for n in ast.walk(s)):
-                return None
-            return i, stmt.value, nxt, stmt.targets[0].id
-        if isinstance(stmt, (ast.Return, ast.Raise)):
-            return None
+                and isinstance(guard, ast.If) and not guard.orelse):
+            continue
+        var = stmt.targets[0].id
+        fallthrough = len(body) == i + 3 and isinstance(body[-1], ast.Return) and dotted(body[-1].value) == var
+        branch = len(guard.body) == 1 and isinstance(guard.body[0], ast.Return) and dotted(guard.body[0].value) == var
+        if fallthrough or branch:
+            return i, stmt.value, guard, var, branch
     return None
 
 
@@ -127,6 +132,7 @@ class Registry:
         self.index = index
         self.purity = index.purity
         self.bindings = {}
+        self._member_scopes = {}
         self.runtime_forward = {}
         # `X = <locator call>; if <test on X>: return X; ...`: forwards X when the
         # binding decides <test> (see guarded_forward_shape / Registry.decide).
@@ -345,7 +351,7 @@ class Registry:
         if not (self.maps or self.bindings) or not isinstance(call, ast.Call):
             return None
         target = self._target(ctx, call)
-        if target is None or target in seen or call.keywords or (len(call.args) > 1 and not self.bindings):
+        if target is None or target in seen or (not self.bindings and (call.keywords or len(call.args) > 1)):
             return None
         def argument_key(arg):
             if isinstance(arg, ast.Name):
@@ -353,8 +359,25 @@ class Registry:
                 if len(bindings) == 1 and bindings[0][0] == "param":
                     return (bound or {}).get(arg.id)
             return self.key(ctx, arg)
-        key = argument_key(call.args[0]) if call.args else None
-        if call.args and key is None:
+        ref = self.index.functions[target]
+        signature = ref.node.args
+        positional = [*signature.posonlyargs, *signature.args][int(bool(ref.owner_class)):]
+        params = [*positional, *signature.kwonlyargs]
+        if len(call.args) > len(positional) or any(isinstance(a, ast.Starred) for a in call.args):
+            return None
+        actual = {p.arg: arg for p, arg in zip(positional, call.args)}
+        keywords = {p.arg for p in params if p not in signature.posonlyargs}
+        for kw in call.keywords:
+            if kw.arg not in keywords or kw.arg in actual:
+                return None
+            actual[kw.arg] = kw.value
+        required = positional[:max(0, len(positional) - len(signature.defaults))]
+        required += [p for p, default in zip(signature.kwonlyargs, signature.kw_defaults) if default is None]
+        if any(p.arg not in actual for p in required):
+            return None
+        values = {name: argument_key(expr) for name, expr in actual.items()}
+        key = values.get(params[0].arg) if params else None
+        if not self.bindings and actual and key is None:
             return None
         mapping = self.readers.get(target)
         binding = self.bindings.get((target, key))
@@ -366,44 +389,236 @@ class Registry:
                 # says nothing about its result; only a stored-instance getter qualifies.
                 init = self._init(target) if initialized and target not in self.readers else None
                 return key, [cls], (label, fingerprint), target in self.readers, init
-        if len(call.args) <= 1 and mapping in self.maps and mapping not in self.invalid:
+        if len(actual) <= 1 and mapping in self.maps and mapping not in self.invalid:
             classes = self.maps[mapping].get(key)
             if classes and all(self._ordinary_construction(q) for q in classes):
                 return key, sorted(classes), None, True, None
         if self.bindings and target in self.runtime_forward:
-            ref, inner = self.runtime_forward[target]
-            params = ref.node.args.args[int(bool(ref.owner_class)):]
-            values = {a.arg: argument_key(arg) for a, arg in zip(params, call.args)}
+            ref, inner, tail = self.runtime_forward[target]
             child = self.purity.ctx_for(ref.module, ref.node, ref.owner_class)
             result = self.lookup(child, inner, values, (*seen, target))
             if result and result[2]:
-                return (*result[:3], False, self._extend(result[4], target, child, ref, inner))
+                init = result[4]
+                prefix = ref.node.body[:-1]
+                if tail:
+                    if init is None or not (init.lookup_only and self._nonthrowing_lookup(child, inner, tail.body[:-1])):
+                        return None
+                    prefix = [*prefix, *tail.body[:-1]]
+                    notes = tuple(f"binding-init pruned except handler in {target} ({ref.file}:{h.lineno})"
+                                  for h in tail.handlers)
+                    init = replace(init, pruned=(*init.pruned, *notes))
+                outer = self._extend(init, target, child, ref, inner, prefix)
+                if tail and outer is None:
+                    return None
+                return (*result[:3], False, outer)
         if self.bindings and target in self.guarded_forward:
-            ref, index, inner, test, var = self.guarded_forward[target]
-            params = ref.node.args.args[int(bool(ref.owner_class)):]
-            values = {a.arg: argument_key(arg) for a, arg in zip(params, call.args)}
+            ref, index, inner, test, var, branch = self.guarded_forward[target]
             child = self.purity.ctx_for(ref.module, ref.node, ref.owner_class)
             result = self.lookup(child, inner, values, (*seen, target))
             # Only an initialized binding (exact class of the stored instance) decides
             # the guard; the other paths of the function are then unreachable.
             if result and result[2] and result[4] is not None and len(result[1]) == 1:
-                if self.decide(child, test.test, {var: ("inst", result[1][0])}) is True:
-                    note = prune_note(ref, test, var, result[1][0], True)
-                    init = result[4]
-                    init = StartupInit(init.locator, init.family, init.chain, (*init.pruned, note))
-                    outer = self._extend(init, target, child, ref, inner, ref.node.body[:index])
-                    return (*result[:3], False, outer)
+                init = result[4]
+                cls = result[1][0]
+                decided = self.decide(child, test.test, {var: ("inst", cls)})
+                if decided is branch:
+                    note = prune_note(ref, test, var, cls, decided)
+                    init = replace(init, pruned=(*init.pruned, note))
+                elif branch or not self._raise_guard_free(child, test, var, cls):
+                    return None
+                outer = self._extend(init, target, child, ref, inner, ref.node.body[:index])
+                return (*result[:3], False, outer)
             return None
-        if target in self.forward:
+        if target in self.forward and (not self.bindings or target in self.runtime_forward):
             ref, inner = self.forward[target]
             args = ref.node.args.args[int(bool(ref.owner_class)):]
-            if len(args) == len(call.args) <= 1 and dotted(inner.func):
+            if len(args) == len(actual) <= 1 and not inner.keywords and dotted(inner.func):
                 child = self.purity.ctx_for(ref.module, ref.node, ref.owner_class)
-                result = self.lookup(child, inner, {a.arg: key for a in args}, (*seen, target))
+                result = self.lookup(child, inner, values, (*seen, target))
                 if result:
                     return (*result[:4], self._extend(result[4], target, child, ref, inner))
                 return None
         return None
+
+    def _nonthrowing_lookup(self, ctx, inner, protected_prefix):
+        """Purity alone cannot exclude exceptions from argument or prefix evaluation."""
+        available = {name for name, entries in ctx.bindings.items()
+                     if len(entries) == 1 and entries[0][0] in {"param", "self"}}
+        def safe(value):
+            return (isinstance(value, ast.Constant) or isinstance(value, ast.Name) and value.id in available
+                    or isinstance(value, ast.Attribute) and self.key(ctx, value) is not None)
+        if isinstance(ctx.fn.body[-1], ast.Try):
+            # These statements completed before control entered the try.
+            for stmt in ctx.fn.body[:-1]:
+                if isinstance(stmt, (ast.ImportFrom, ast.Import)):
+                    available.update(a.asname or a.name.split(".")[0] for a in stmt.names)
+                if isinstance(stmt, ast.Assign):
+                    available.update(t.id for t in stmt.targets if isinstance(t, ast.Name))
+        for stmt in protected_prefix:
+            if isinstance(stmt, ast.Pass):
+                continue
+            if not (isinstance(stmt, ast.Assign) and safe(stmt.value)
+                    and all(isinstance(t, ast.Name) for t in stmt.targets)):
+                return False
+            available.update(t.id for t in stmt.targets)
+        if isinstance(inner.func, ast.Attribute) and not safe(inner.func.value):
+            return False
+        if isinstance(inner.func, ast.Name) and ctx.bindings.get(inner.func.id) and inner.func.id not in available:
+            return False
+        return all(safe(v) for v in [*inner.args, *(kw.value for kw in inner.keywords)])
+
+    def _raise_guard_free(self, ctx, guard, var, cls):
+        if not isinstance(guard.body[-1], ast.Raise) or not self._plain_class(cls):
+            return False
+        # Only straight-line local assignments, expressions and raises. No
+        # context managers, callbacks, suspension or nonlocal writes.
+        typed = copy(ctx)
+        typed.name_types = {var: ("inst", cls)}
+        # A truth test on the service itself can invoke repository code.
+        truths = [guard.test]
+        for node in ast.walk(guard.test):
+            if isinstance(node, ast.BoolOp):
+                truths.extend(node.values)
+            elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                truths.append(node.operand)
+        if any(dotted(expr) == var for expr in truths) and any(
+                self.guard_member(cls, hook)[0] != "data" for hook in ("__bool__", "__len__")):
+            return False
+        for stmt in guard.body:
+            if isinstance(stmt, ast.Assign):
+                if not all(isinstance(t, ast.Name) and not any(k == "other" for k, _ in
+                           ctx.bindings.get(t.id, ())) for t in stmt.targets):
+                    return False
+            elif isinstance(stmt, ast.Raise):
+                # Raising an exception class implicitly constructs it.
+                for expr in (stmt.exc, stmt.cause):
+                    if expr is None or isinstance(expr, (ast.Call, ast.Constant)):
+                        continue
+                    ident = self.purity.identity(typed, expr)
+                    if not (ident and ident[0] == "builtin" and _is_exception_builtin(ident[1])):
+                        return False
+            elif not isinstance(stmt, (ast.Expr, ast.Pass)):
+                return False
+        ok, deps = self.purity._scoped(lambda: all(
+            self._guard_tree_free(typed, node, var, set()) for node in [guard.test, *guard.body]))
+        return ok and not deps
+
+    def guard_member(self, cls, attr):
+        """Resolve implicit reads on an exact instance, rejecting unknown descriptors."""
+        purity = self.purity
+        if not self._plain_class(cls) or purity.is_model_class(cls):
+            return "unknown", None
+        mro = purity._mro(cls, include_external=True)
+        if mro is None:
+            return "unknown", None
+        member = None
+        for owner in mro:
+            if owner in {"object", "abc.ABC"}:
+                continue
+            if owner not in purity.class_defs:
+                return "unknown", None
+            module, node = purity.class_defs[owner]
+            if owner not in self._member_scopes:
+                self._member_scopes[owner] = _Ctx.class_scope(module, node)
+            scope = self._member_scopes[owner]
+            if (node.decorator_list or "__getattr__" in scope.bindings
+                    or "__getattribute__" in scope.bindings):
+                return "unknown", None
+            entries = scope.bindings.get(attr)
+            if not entries or member:
+                continue
+            if len(entries) != 1:
+                return "unknown", None
+            kind, payload = entries[0]
+            if kind == "assign":
+                value, _ = payload
+                if value is None:
+                    continue  # an annotation alone does not hide an inherited descriptor
+                if not isinstance(value, ast.Constant):
+                    return "unknown", None
+                member = "data", None
+            elif kind == "member" and isinstance(payload, ast.FunctionDef) and payload in node.body:
+                ref = self.index.functions[f"{owner}.{attr}"]
+                if not payload.decorator_list:
+                    member = "method", ref
+                elif (len(payload.decorator_list) == 1
+                      and purity.identity(scope, payload.decorator_list[0]) == ("builtin", "property")):
+                    member = "property", ref
+                else:
+                    return "unknown", None
+            else:
+                return "unknown", None
+        return member or ("data", None)
+
+    def _guard_tree_free(self, ctx, tree, exact, active):
+        purity = self.purity
+        for node in ast.walk(tree):
+            if isinstance(node, ast.expr) and not isinstance(node, (
+                    ast.Name, ast.Constant, ast.Attribute, ast.Call, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Tuple)):
+                return False
+            if isinstance(node, ast.UnaryOp) and not isinstance(node.op, ast.Not):
+                return False
+            if isinstance(node, ast.Compare) and not all(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops):
+                return False
+            if isinstance(node, ast.Call):
+                if not purity.call_free(ctx, node):
+                    return False
+                if any(kw.arg is None for kw in node.keywords):
+                    return False
+                ident = purity.identity(ctx, node.func)
+                if ident and ident[0] == "builtin" and _is_exception_builtin(ident[1]):
+                    continue
+                env = {exact: ctx.name_types[exact]} if exact is not None else {}
+                if self.decide(ctx, node, env) is not None:
+                    continue
+                # Ordinary call purity abstracts away implicit descriptor reads.
+                # Inspect source-visible helpers as strictly as property getters.
+                targets = purity.dispatch_targets(ctx, node)
+                if not targets:
+                    return False
+                for module, fn, owner in targets:
+                    if fn.decorator_list or fn in active:
+                        return False
+                    child = copy(purity.ctx_for(module, fn, owner))
+                    child.name_types = {}
+                    receiver = None
+                    if owner and exact and isinstance(node.func, ast.Attribute) and dotted(node.func.value) == exact:
+                        receiver = child.self_name
+                        child.name_types[receiver] = ctx.name_types[exact]
+                    if not self._guard_reads_free(child, fn, receiver, active):
+                        return False
+            if isinstance(node, ast.Attribute):
+                base = purity.etype(ctx, node.value)
+                if not base or base[0] != "inst":
+                    return False
+                # Only the binding (and the getter's self) has an exact class.
+                # A nested annotated field could hold an overriding subclass.
+                if dotted(node.value) != exact and purity._descendants(base[1]):
+                    return False
+                kind, getter = self.guard_member(base[1], node.attr)
+                if kind == "unknown":
+                    return False
+                if kind == "property":
+                    if getter.node in active:
+                        return False
+                    child = copy(purity.ctx_for(getter.module, getter.node, getter.owner_class))
+                    child.name_types = {child.self_name: base}
+                    if not self._guard_reads_free(child, getter.node, child.self_name, active):
+                        return False
+        purity._note(ctx.type_deps)
+        return True
+
+    def _guard_reads_free(self, ctx, fn, exact, active):
+        for stmt in fn.body:
+            if isinstance(stmt, ast.Assign):
+                if not all(isinstance(t, ast.Name) and len(ctx.bindings.get(t.id, ())) == 1
+                           for t in stmt.targets):
+                    return False
+            elif not isinstance(stmt, (ast.Return, ast.Expr, ast.Pass)):
+                return False
+            if not self._guard_tree_free(ctx, stmt, exact, active | {fn}):
+                return False
+        return True
 
     def _init(self, locator):
         ref = self.index.functions.get(locator)
@@ -418,9 +633,17 @@ class Registry:
 
         The caller then falls back to analyzing the wrapper normally; the premise
         can still apply to the inner locator call when that call is reached."""
-        if init is None or not self._startup_wrapper(ctx, ref, inner, init.family, prefix):
+        if init is None:
             return None
-        return StartupInit(init.locator, init.family, (target, *init.chain), init.pruned)
+        ok, deps = self.purity._scoped(lambda: self._startup_wrapper(ctx, ref, inner, init.family, prefix))
+        if not ok or deps or ctx.type_deps:
+            return None
+        # A guarded forward may return only the stored instance, yet still
+        # raise. Such a chain cannot by itself make an outer handler unreachable.
+        lookup_only = (init.lookup_only and target not in self.guarded_forward
+                       and not isinstance(ref.node.body[-1], ast.Try)
+                       and self._nonthrowing_lookup(ctx, inner, ref.node.body[:-1]))
+        return replace(init, chain=(target, *init.chain), lookup_only=lookup_only)
 
     def _startup_wrapper(self, ctx, ref, inner, family, prefix=None):
         """Whether `ref` only performs locator bookkeeping before forwarding `inner`.
@@ -462,7 +685,7 @@ class Registry:
                     return False
         for value in [*inner.args, *(kw.value for kw in inner.keywords)]:
             for node in ast.walk(value):
-                if isinstance(node, (ast.Await, ast.NamedExpr, ast.Lambda)):
+                if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr, ast.Lambda)):
                     return False
                 if isinstance(node, ast.Call) and not purity.call_free(ctx, node):
                     return False
@@ -561,6 +784,8 @@ class Registry:
                 if obj[0] != "inst" or any(k[0] != "cls" for k in kinds):
                     raise _Undecided
                 results = [self._isinstance(obj[1], k[1]) for k in kinds]
+                if None in results:
+                    raise _Undecided  # an unresolved instance check can run a hook
                 if any(r is True for r in results):
                     return ("bool", True)
                 if all(r is False for r in results):
@@ -727,20 +952,26 @@ def load_bindings(index, path):
         raise ValueError("unsupported bindings schema")
     for name, ref in index.functions.items():
         node = ref.node
-        if node.decorator_list or not node.body or not isinstance(node.body[-1], ast.Return):
+        if (node.decorator_list or not node.body or isinstance(node, ast.AsyncFunctionDef)
+                or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(node))):
             continue
-        inner = node.body[-1].value
-        if isinstance(inner, ast.Call) and sum(isinstance(n, ast.Return) for n in ast.walk(node)) == 1:
-            index.registry.runtime_forward[name] = ref, inner
-    for name, ref in index.functions.items():
-        if name in index.registry.runtime_forward or not ref.node.body:
-            continue
-        shape = guarded_forward_shape(ref.node)
-        if shape is not None:
-            i, inner, test, var = shape
-            ctx = index.purity.ctx_for(ref.module, ref.node, ref.owner_class)
-            if len(ctx.bindings.get(var, ())) == 1:
-                index.registry.guarded_forward[name] = ref, i, inner, test, var
+        tail = node.body[-1]
+        prefix = node.body[:-1]
+        protected = tail if isinstance(tail, ast.Try) else None
+        if protected:
+            if protected.orelse or protected.finalbody:
+                continue
+            prefix = [*prefix, *protected.body[:-1]]
+            tail = protected.body[-1]
+        if (isinstance(tail, ast.Return) and isinstance(tail.value, ast.Call)
+                and not any(isinstance(n, ast.Return) for stmt in prefix for n in ast.walk(stmt))):
+            index.registry.runtime_forward[name] = ref, tail.value, protected
+        else:
+            shape = guarded_forward_shape(node)
+            if shape:
+                ctx = index.purity.ctx_for(ref.module, node, ref.owner_class)
+                if len(ctx.bindings.get(shape[3], ())) == 1:
+                    index.registry.guarded_forward[name] = (ref, *shape)
     choices = defaultdict(set)
     if any(data["dependency_overrides"].values()):
         return {}

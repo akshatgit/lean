@@ -51,6 +51,7 @@ SECURITY_SCHEMES = {
     "fastapi.security.OAuth2PasswordBearer", "fastapi.security.OAuth2AuthorizationCodeBearer",
     "fastapi.security.HTTPBearer", "fastapi.security.api_key.APIKeyHeader",
     "fastapi.security.api_key.APIKeyQuery", "fastapi.security.api_key.APIKeyCookie",
+    "fastapi.security.oauth2.OAuth2AuthorizationCodeBearer",
     "fastapi.security.oauth2.OAuth2PasswordBearer", "fastapi.security.http.HTTPBearer",
 }
 JWT_DECODERS = {"jwt.decode", "jose.jwt.decode", "jwt.api_jwt.decode"}
@@ -89,7 +90,7 @@ def server_side(ctx, fn, e, untrackable=frozenset(), depth=0) -> bool:
             if kind == "assign" and payload[0] is not None and server_side(
                     ctx, fn, payload[0], untrackable, depth + 1):
                 continue
-            if kind == "other" and fn is not None and _loop_target_server_side(
+            if kind in {"iteration", "other"} and fn is not None and _loop_target_server_side(
                     ctx, fn, node.id, untrackable, depth):
                 continue
             return False
