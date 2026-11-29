@@ -182,3 +182,86 @@ def prompt_packs(worklist: dict, purity, limit: int = 25) -> list:
 
 def dumps(worklist: dict) -> str:
     return json.dumps(worklist, indent=2)
+
+
+def _selector_shape(pred):
+    if isinstance(pred, bool):
+        return str(pred).lower()
+    op, operands = next(iter(pred.items()))
+    if op in ("and", "or"):
+        return "(" + f" {op} ".join(sorted({_selector_shape(p) for p in operands})) + ")"
+    def term(t):
+        kind, value = next(iter(t.items()))
+        if kind == "field":
+            return value
+        if kind == "param" and value.startswith("config:"):
+            return "config"
+        return kind
+
+    if op == "eq":
+        a, b = operands
+        if "field" in b or ("field" not in a and term(a) > term(b)):
+            a, b = b, a
+        return term(a) + "==" + term(b)
+    return f"{operands[0]}({term(operands[1])},{term(operands[2])})"
+
+
+def build_phase2(results):
+    groups, targets = {}, {}
+    endpoints = set()
+    def count(table, key, endpoint, **fields):
+        group = table.setdefault(key, dict(fields, endpoints=set(), effect_count=0))
+        group["endpoints"].add(endpoint)
+        group["effect_count"] += 1
+        return group
+
+    for result in results:
+        ep = result.endpoint
+        endpoint = f"{ep.key} ({ep.file}:{ep.line})"
+        for er in result.effects:
+            if er.verdict not in ("possible_violation", "violation"):
+                continue
+            e = er.effect
+            endpoints.add(endpoint)
+            origin = getattr(e, "origin", (ep.file, e.line))
+            if isinstance(origin, tuple):
+                origin = ":".join(map(str, origin))
+            shape = _selector_shape(e.selector)
+            key = origin, e.kind, e.resource, shape
+            group = count(groups, key, endpoint, origin=origin, kind=e.kind,
+                          resource=e.resource, selector_shape=shape)
+            preceding = {c.oracle_target for c in ep.unmodeled_checks
+                         if c.oracle_target and c.line <= e.line}
+            principal = e.kind == "read" and (getattr(e, "_credential_lookup_fn", None) is not None
+                or getattr(e, "_principal_chain", False) and e.resource.lower() == "user"
+                or e.resource.lower() == "user" and "principal" in shape)
+            if preceding or group.get("triage") == "opaque_guard_on_path":
+                group["triage"] = "opaque_guard_on_path"
+            elif principal:
+                group["triage"] = "principal_read"
+            else:
+                group.setdefault("triage", "no_guard_request_keyed" if shape == "true" or
+                                 "param" in shape else "other")
+            for name in preceding:
+                count(targets, name, endpoint, target=name)
+
+    def ranked(table):
+        rows = []
+        for key, row in sorted(table.items()):
+            row["endpoints"] = sorted(row["endpoints"])
+            row["endpoint_count"] = len(row["endpoints"])
+            rows.append(row)
+        return sorted(rows, key=lambda r: (-r["endpoint_count"], -r["effect_count"]))
+
+    return {"blocked_endpoints": len(endpoints), "groups": ranked(groups), "targets": ranked(targets)}
+
+
+def text_phase2(report, top=25):
+    lines = [f"{report['blocked_endpoints']} endpoints with blocked effects.", "Effect groups"]
+    for g in report["groups"][:top]:
+        lines.append(f"  {g['endpoint_count']} endpoints, {g['effect_count']} effects  "
+                     f"{g['origin']} {g['resource']}.{g['kind']} {g['selector_shape']} [{g['triage']}]")
+    lines.append("Guard targets")
+    for t in report["targets"][:top]:
+        lines.append(f"  {t['endpoint_count']} endpoints, {t['effect_count']} effects  {t['target']}")
+    return "\n".join(lines)

@@ -109,6 +109,7 @@ class GuardSummary:
     status: str
     guard: object
     source: HelperSource
+    certificate: dict | None = None
 
 
 def validate_guard(data, source):
@@ -116,7 +117,7 @@ def validate_guard(data, source):
         raise ValueError("expected a guard summary mapping")
     if data.get("kind") != "guard" or data.get("mode") not in ("bool", "raises"):
         raise ValueError("invalid guard kind or mode")
-    if data.get("status") not in ("assumed", "reviewed"):
+    if data.get("status") not in ("assumed", "reviewed", "verified"):
         raise ValueError("invalid guard status")
     if data.get("source") != {"file": source.file, "sha256": source.sha256}:
         raise ValueError("stale summary: source fingerprint mismatch")
@@ -130,9 +131,18 @@ def validate_guard(data, source):
         datetime.fromisoformat(author["at"].replace("Z", "+00:00"))
     except ValueError as exc:
         raise ValueError("invalid drafted_by timestamp") from exc
+    spans = data.get("evidence_spans", [])
+    if not isinstance(spans, list) or any(
+            not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int for n in pair)
+            or not 1 <= pair[0] <= pair[1] for pair in spans):
+        raise ValueError("invalid evidence spans")
+    if "verification" in data and not isinstance(data["verification"], dict):
+        raise ValueError("invalid verification metadata")
     evidence = data.get("evidence")
     lines = {" ".join(line.split()) for line in source.text.splitlines()}
-    if not isinstance(evidence, list) or not evidence or any(
+    if evidence is None and data.get("evidence_spans"):
+        evidence = []
+    if not isinstance(evidence, list) or not (evidence or data.get("evidence_spans")) or any(
         not isinstance(line, str) or not line.strip() or " ".join(line.split()) not in lines
         for line in evidence
     ):
@@ -140,4 +150,4 @@ def validate_guard(data, source):
     guard = _predicate(data.get("guard"), source.args)
     if guard is True:
         raise ValueError("vacuous guard")
-    return GuardSummary(data["call"], data["mode"], data["status"], guard, source)
+    return GuardSummary(data["call"], data["mode"], data["status"], guard, source, dict(data))

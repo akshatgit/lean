@@ -133,6 +133,7 @@ class Registry:
         self.purity = index.purity
         self.bindings = {}
         self._member_scopes = {}
+        self._shadowed_methods = None
         self.runtime_forward = {}
         # `X = <locator call>; if <test on X>: return X; ...`: forwards X when the
         # binding decides <test> (see guarded_forward_shape / Registry.decide).
@@ -802,9 +803,39 @@ class Registry:
                 if isinstance(key, ast.Constant) and key.value in self.index.modules:
                     return ("mod_or_none", key.value)
                 raise _Undecided
+            if (isinstance(e.func, ast.Attribute) and isinstance(e.func.value, ast.Name)
+                    and not e.args and not e.keywords):
+                receiver = env.get(e.func.value.id)
+                if receiver and receiver[0] == "inst":
+                    kind, ref = self.guard_member(receiver[1], e.func.attr)
+                    if kind == "method" and self._constant_method(ref):
+                        return ("bool", single_body(ref.node).value.value)
             if ident and ident[0] == "func" and depth < 3:
                 return self._inline(e, ident[1], ctx, env, depth)
         raise _Undecided
+
+    def _constant_method(self, ref):
+        """Only a non-shadowed, exact-instance method returning a boolean literal."""
+        fn = ref.node
+        stmt = single_body(fn)
+        if not (isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Constant)
+                and type(stmt.value.value) is bool and len(fn.args.args) == 1
+                and not (fn.args.kwonlyargs or fn.args.posonlyargs or fn.args.vararg or fn.args.kwarg)):
+            return False
+        if self._shadowed_methods is None:
+            names = set()
+            for _, tree in self.index.modules.values():
+                for n in ast.walk(tree):
+                    if isinstance(n, ast.Attribute):
+                        if isinstance(n.ctx, (ast.Store, ast.Del)):
+                            names.add(n.attr)
+                        if n.attr == "__dict__":
+                            names.add(None)
+                    if isinstance(n, ast.Call) and leaf(n.func) in ("setattr", "delattr", "__setattr__", "vars"):
+                        key = n.args[1] if len(n.args) > 1 else None
+                        names.add(key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None)
+            self._shadowed_methods = names
+        return fn.name not in self._shadowed_methods and None not in self._shadowed_methods
 
     def _inline(self, call, name, ctx, env, depth):
         module, fn = self.purity.toplevel_funcs[name]

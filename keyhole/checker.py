@@ -136,7 +136,7 @@ def check_endpoints(endpoints: list, policy: Policy) -> list:
                         key=key, res=e.resource, kind=e.kind)
                 if verdict == "safe":
                     verdict = "safe_assumed"
-            if verdict == "safe" and ("generated_by" in policy.metadata or profile_assumptions or ep.uses_assumed_guard or
+            if verdict == "safe" and ("generated_by" in policy.metadata or profile_assumptions or e.uses_assumed_guard or
                                       (e.assumed_from and e.assumed_from.startswith("helper-guard:"))):
                 verdict = "safe_assumed"
             blockers = []

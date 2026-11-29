@@ -32,10 +32,13 @@ def _load(args):
     policy = load_policy(policy_path)
     assumptions = _assumptions(args, repo)
     adapter = adapters.pick(repo, getattr(args, "adapter", None))
+    summaries = load_summaries(repo)
+    if getattr(args, "phase2", False):
+        summaries.candidates = {}
     try:
         endpoints = adapter.extract(
             repo,
-            load_summaries(repo),
+            summaries,
             include_tests=getattr(args, "include_tests", False),
             policy=policy,
             assumptions=assumptions,
@@ -130,13 +133,16 @@ def cmd_worklist(args) -> int:
     _repo, policy, endpoints = _load(args)
     results = check_endpoints(endpoints, policy)
     purity = args._adapter.last_index.purity
-    data = worklist.build(results, purity, top=args.top, include_possible=args.include_possible)
+    data = (worklist.build_phase2(results) if args.phase2 else
+            worklist.build(results, purity, top=args.top, include_possible=args.include_possible))
     if args.prompt_pack:
         directory = Path(args.prompt_pack)
         directory.mkdir(parents=True, exist_ok=True)
-        for i, pack in enumerate(worklist.prompt_packs(data, purity, limit=args.top), 1):
+        packs = data["targets"][:args.top] if args.phase2 else worklist.prompt_packs(data, purity, limit=args.top)
+        for i, pack in enumerate(packs, 1):
             (directory / f"{i:03d}.json").write_text(json.dumps(pack, indent=2))
-    output = worklist.dumps(data) if args.format == "json" else worklist.text(data, top=args.top)
+    render = worklist.text_phase2 if args.phase2 else worklist.text
+    output = worklist.dumps(data) if args.format == "json" else render(data, top=args.top)
     if args.out:
         Path(args.out).write_text(output)
     else:
@@ -351,6 +357,7 @@ def main(argv=None) -> int:
         sp.add_argument("--assumptions")
         sp.add_argument("--adapter")
         if name == "worklist":
+            sp.add_argument("--phase2", action="store_true", help="rank blocked effects and guard targets")
             sp.add_argument("--include-possible", action="store_true",
                             help="also rank effect-capable blockers on POSSIBLE VIOLATION endpoints")
             sp.add_argument("--format", choices=["text", "json"], default="text")

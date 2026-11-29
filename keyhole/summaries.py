@@ -62,6 +62,8 @@ def load_summaries(repo: Path) -> Summaries:
         return out
     for f in sorted(d.glob("*.yaml")):
         data = yaml.safe_load(f.read_text()) or {}
+        if data.get("kind") == "refuted":
+            continue
         if data.get("kind") == "guard":
             call = data.get("call")
             try:

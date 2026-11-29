@@ -168,6 +168,7 @@ class _RepoIndex:
         self.methods_by_name: dict[str, list[_FunctionRef]] = {}
         self.classes: set[str] = set()
         self.guard_sources = {}
+        self.guard_proofs = {}
         self.summary_cache: dict[tuple, _HelperAnalysis] = {}
         self.depth_truncated_summary_cache: dict[tuple, _HelperAnalysis] = {}
         self.cycle_truncated_summary_cache: dict[tuple, _HelperAnalysis] = {}
@@ -573,6 +574,59 @@ class _RepoIndex:
         return False
 
 
+class _KeyPredicate(dict):
+    """A summary about a request key is applicable only to effects selecting that key."""
+
+    def __init__(self, pred, keys):
+        super().__init__(pred)
+        self.keys = keys
+
+
+def _scope_keys(pred, selector):
+    if isinstance(pred, _KeyPredicate):
+        def selects(p, key):
+            if not isinstance(p, dict):
+                return False
+            if "or" in p:
+                return all(selects(x, key) for x in p["or"])
+            if "and" in p:
+                return any(selects(x, key) for x in p["and"])
+            return any(t == key for t in p.get("eq", [])) and any("field" in t for t in p.get("eq", []))
+        return dict(pred) if all(selects(selector, key) for key in pred.keys) else True
+    if isinstance(pred, _AssumedPredicate):
+        inner = _scope_keys(pred.predicate, selector)
+        return _AssumedPredicate(inner, pred.symbol) if isinstance(inner, dict) else inner
+    if isinstance(pred, dict):
+        for op, combine in (("or", air.or_), ("and", air.and_)):
+            if op in pred:
+                return combine(*(_scope_keys(x, selector) for x in pred[op]))
+    return pred
+
+
+class _AssumedPredicate(dict):
+    """Preserve attribution through boolean composition and row-state joins."""
+
+    def __init__(self, pred, symbol):
+        super().__init__(pred)
+        self.symbol = symbol
+        self.predicate = pred
+
+    def __repr__(self):
+        # Internal summary cache and merge keys include the proof provenance.
+        return f"{self.symbol}({dict.__repr__(self)})"
+
+
+def _assumed_predicate(pred):
+    if isinstance(pred, _AssumedPredicate):
+        return pred.symbol
+    if isinstance(pred, dict):
+        for child in pred.get("and", pred.get("or", ())):
+            symbol = _assumed_predicate(child)
+            if symbol:
+                return symbol
+    return None
+
+
 class _FieldTerm(dict):
     """An AIR `{"field": name}` term that remembers which local row variable it was read
     from.  AIR itself has a single implicit row per effect, so a field term is only
@@ -628,6 +682,7 @@ class _QueryState:
     sqlmodel_entity_select: bool = False
     # Key origin (provenance.key_of) of each top-level equality conjunct of the filter.
     key_origins: list = field(default_factory=list)
+    variants: list = field(default_factory=list)  # (selector conjuncts, path guards)
 
 
 @dataclass
@@ -685,7 +740,7 @@ def _origin_effect_ids(origin):
 
 def _effect_key(effect, site):
     return (effect.kind, effect.resource, effect.origin, effect.assumed_from, site,
-            repr(effect.selector), tuple(map(repr, effect.guards)),
+            effect.uses_assumed_guard, repr(effect.selector), tuple(map(repr, effect.guards)),
             repr(getattr(effect, "_key_origin", None)), getattr(effect, "_credential_lookup_fn", None))
 
 
@@ -921,6 +976,7 @@ class _FunctionAnalyzer:
         self.query_results: dict[str, _QueryState] = {}
         self.global_guards = []
         self.write_path_guards = []
+        self.bound_services = {}
         self.global_assumed_from = None
         self.updated = set()
         self.unresolved_values: dict[str, tuple[str, int]] = {}
@@ -1050,6 +1106,17 @@ class _FunctionAnalyzer:
                 r["read_emitted"] = True
         self._sync_row_effects()
         self._sync_guarded_return()
+        for effect in self.ep.effects:
+            # Never let a guard folded into a selector attest its own object key.
+            effect.selector = _scope_keys(effect.selector, None)
+            effect.guards = [g for p in effect.guards if (g := _scope_keys(p, effect.selector)) is not True]
+            if effect._analysis_id in self._principal_dep_effect_ids:
+                effect._principal_chain = True
+            symbol = _assumed_predicate(air.and_(effect.selector, *effect.guards))
+            if symbol:
+                effect.assumed_from = "helper-guard:" + symbol
+            effect.uses_assumed_guard |= bool(symbol or (effect.assumed_from or "").startswith("helper-guard:"))
+        self.ep.uses_assumed_guard = any(e.uses_assumed_guard for e in self.ep.effects)
         self._deduplicate_summary()
 
     def _deduplicate_summary(self):
@@ -1194,6 +1261,26 @@ class _FunctionAnalyzer:
             for node in ast.walk(top):
                 self._visited.add(id(node))
 
+    def _initialized_service(self, value):
+        registry = self.index.registry
+        if not registry.bindings:
+            return None
+        ctx = self._pctx()
+        if isinstance(value, ast.Name):
+            entries = ctx.bindings.get(value.id, ())
+            if len(entries) != 1:
+                return None
+            if entries[0][0] == "param":
+                return self.bound_services.get(value.id)
+            if entries[0][0] != "assign":
+                return None
+            value = entries[0][1][0]
+        if isinstance(value, ast.Call) and id(value) not in self.syntax.nested:
+            result = registry.lookup(ctx, value)
+            if result and result[2] and result[4] is not None and len(result[1]) == 1:
+                return result[0], result[1][0], result[2], result[4]
+        return None
+
     def _binding_branch(self, s):
         """(value, notes) when the initialized binding of a local decides `if` test
         s.test (Registry.decide), else None.  The local must be assigned exactly once
@@ -1204,18 +1291,11 @@ class _FunctionAnalyzer:
         env, keys = {}, {}
         # Bindings are collected over nested scopes too; only an assignment in this
         # function's own scope binds the name the test reads.
-        nested = self.syntax.nested
         for name in sorted({n.id for n in ast.walk(s.test) if isinstance(n, ast.Name)}):
-            items = ctx.bindings.get(name, [])
-            if len(items) != 1 or items[0][0] != "assign":
-                continue
-            value = items[0][1][0]
-            if not isinstance(value, ast.Call) or id(value) in nested or id(s) in nested:
-                continue
-            result = registry.lookup(ctx, value)
-            if result and result[2] and result[4] is not None and len(result[1]) == 1:
-                env[name] = ("inst", result[1][0])
-                keys[name] = (result[0], result[1][0], result[2], result[4])
+            binding = self._initialized_service(ast.Name(id=name))
+            if binding:
+                keys[name] = binding
+                env[name] = ("inst", binding[1])
         if not env:
             return None
         decided = registry.decide(ctx, s.test, env)
@@ -1256,6 +1336,7 @@ class _FunctionAnalyzer:
             note = prune_note(ref, s, name, cls, decided)
             self._assume_note(f"binding-init:{key}", note)
             notes.append(note)
+        self._assume(f"binding-branch:{self.ep.file}:{s.lineno}", "; ".join(notes))
         return decided, notes
 
     def _assume_entry(self, entry):
@@ -1553,7 +1634,16 @@ class _FunctionAnalyzer:
     def _common_lists(lists: list[list]) -> list:
         if not lists:
             return []
-        return [item for item in lists[0] if all(item in other for other in lists[1:])]
+        common = []
+        for item in lists[0]:
+            if all(item in other for other in lists[1:]):
+                # Either path may be taken. Prefer the conditional proof if
+                # another path reached the same fact through an assumption.
+                if isinstance(item, dict):
+                    item = next((p for items in lists for p in items
+                                 if p == item and _assumed_predicate(p)), item)
+                common.append(item)
+        return common
 
     def _merge_query_filters(self, variants):
         """Rows reachable on any branch; factor shared clauses before the union."""
@@ -1582,7 +1672,7 @@ class _FunctionAnalyzer:
         if len(bindings) == 1:
             return first
         if all(row["model"] == first["model"] and row["selector"] == first["selector"]
-               and row.get("guards", []) == first.get("guards", [])
+               and repr(row.get("guards", [])) == repr(first.get("guards", []))
                and row.get("effect_id") == first.get("effect_id")
                and row.get("assumed_from") == first.get("assumed_from")
                and row.get("read_emitted", False) == first.get("read_emitted", False)
@@ -1608,7 +1698,7 @@ class _FunctionAnalyzer:
         first["read_emitted"] = all(row.get("read_emitted", False) for row in bindings)
         return first
 
-    def _merge_states(self, states: list[_AnalysisState]) -> _AnalysisState:
+    def _merge_states(self, states: list[_AnalysisState], *, split_queries=False) -> _AnalysisState:
         if len(states) == 1:
             return copy.deepcopy(states[0])
         merged = copy.deepcopy(states[0])
@@ -1656,6 +1746,18 @@ class _FunctionAnalyzer:
                 item.key_origins = self._common_lists([v.key_origins for v in variants])
                 item.executed = all(variant.executed for variant in variants)
                 item.effect_emitted = all(variant.effect_emitted for variant in variants)
+                item.variants = []
+                if (split_queries and not item.executed and
+                        (any(q.variants for q in variants) or any(q.conds != variants[0].conds for q in variants))):
+                    arms = []
+                    for state, q in zip(states, variants):
+                        extra = [p for p in state.global_guards if p not in merged.global_guards]
+                        for conds, guards in q.variants or [(q.conds, [])]:
+                            arm = (list(conds), [*guards, *extra])
+                            if not any(arm == a and repr(arm) == repr(a) for a in arms):
+                                arms.append(arm)
+                    if 1 < len(arms) <= 4:
+                        item.variants = sorted(arms, key=lambda arm: len(arm[0]) + len(arm[1]))
                 merged.queries[name] = item
 
         result_names = bound_everywhere("query_results")
@@ -1727,6 +1829,8 @@ class _FunctionAnalyzer:
             first.model, self._merge_query_filters(queries), first.terminal,
             sqlmodel_entity_select=all(q.sqlmodel_entity_select for q in queries),
             key_origins=self._common_lists([q.key_origins for q in queries]))
+        if len(queries) == 1:
+            self.returned_query.variants = copy.deepcopy(first.variants)
         for spine in self._returned_query_spines:
             self._visited.update(spine)
 
@@ -2645,14 +2749,32 @@ class _FunctionAnalyzer:
                   or not self.index.purity._decorators_ok(ref.module, fn, ref.owner_class)
                   or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(fn))):
                 reason = "unbindable summary: unsupported call convention"
-            else:
+            elif summary.status == "verified" or (summary.certificate or {}).get("verification"):
+                # Never trust a serialized status. Delegates and overrides can change
+                # while the primary helper's fingerprint stays the same.
+                from ..guard_verify import verify_helper_guard
+                if symbol not in self.index.guard_proofs:
+                    self.index.guard_proofs[symbol] = verify_helper_guard(
+                        self.index.repo, self.index, ref, summary.certificate or {})
+                proof = self.index.guard_proofs[symbol]
+                if proof.status == "REFUTED" or (summary.status == "verified" and proof.status != "VERIFIED"):
+                    reason = "refuted summary: " + ", ".join(proof.objections)
+            if not reason:
                 pred = self._bind_guard(summary, fn, call, bound_method)
                 if pred is not None:
                     key = f"summary:{symbol}"
-                    if summary.status == "reviewed":
+                    if summary.status == "verified":
+                        return pred
+                    from ..guard_verify import _atoms
+                    has_relation = any("member" in atom for atom in _atoms(pred))
+                    if summary.status == "reviewed" and not has_relation:
                         key = "reviewed:" + key
                     else:
-                        self.ep.uses_assumed_guard = True
+                        pred = _AssumedPredicate(pred, symbol)
+                        proof = self.index.guard_proofs.get(symbol)
+                        if proof:
+                            for premise, reason in proof.premises.items():
+                                self._assume(premise, reason)
                     self._assume(key, f"{summary.status} guard summary for {symbol}")
                     return pred
                 reason = "unbindable summary"
@@ -2693,12 +2815,48 @@ class _FunctionAnalyzer:
             if isinstance(default, ast.Constant):
                 bound.setdefault(arg.arg, default)
 
+        for actual in bound.values():
+            base = actual.value if isinstance(actual, ast.Attribute) else actual
+            if isinstance(base, ast.Name):
+                origin = self.origins.get(base.id)
+                if base.id in self.creates or (origin and origin[0] == "struct"):
+                    return None
+
         def bind_field(name, attr):
+            actual = bound.get(name)
+            if isinstance(actual, ast.Name):
+                origin = self.origins.get(actual.id)
+                if prov.is_caller(origin) and origin[2] and not origin[1]:
+                    return air.principal(attr)
             formal = ast.Attribute(value=ast.Name(id=name), attr=attr)
             return self.term(self._guard_operand(formal, bound))
 
-        return instantiate(summary.guard, lambda n: self.term(self._guard_operand(ast.Name(id=n), bound)),
+        pred = instantiate(summary.guard, lambda n: self.term(self._guard_operand(ast.Name(id=n), bound)),
                            bind_field)
+
+        if pred is None:
+            return None
+        return self.verify_call_site_guard(pred)
+
+    def verify_call_site_guard(self, pred):
+        """G3/G4/G7. Row terms retain their receiver until _attach_guard."""
+        from ..guard_verify import _atoms
+        keys = []
+        for atom in _atoms(pred):
+            if "member" in atom:
+                _, subj, obj = atom["member"]
+                if "principal" not in subj:
+                    return None
+                if "param" in obj or "principal" in obj:
+                    keys.append(obj)
+            elif any("param" in t for t in atom["eq"]):
+                if not any("principal" in t for t in atom["eq"]):
+                    return None
+                keys.extend(t for t in atom["eq"] if "param" in t)
+        sources = _field_rows(pred)
+        if len(sources) > 1 or not sources.issubset(self.rows):
+            return None
+        return _KeyPredicate(pred, keys) if keys else pred
 
     def _synth_call_guard(self, call, ctx=None, outer_bound=None, enclosing=()):
         """Compile the truthy path of a module-level boolean helper."""
@@ -2867,7 +3025,7 @@ class _FunctionAnalyzer:
                 return _QueryState(
                     state.model, list(state.conds), state.terminal,
                     state.executed, state.effect_emitted, state.sqlmodel_entity_select,
-                    list(state.key_origins),
+                    list(state.key_origins), copy.deepcopy(state.variants),
                 )
             return None
         if not isinstance(e, ast.Call):
@@ -2934,6 +3092,7 @@ class _FunctionAnalyzer:
             return state
         if state.model is None:
             return None       # no table yet: nothing below can be interpreted
+        previous = len(state.conds)
         if f.attr in ("filter", "where"):
             # A filter added on one path constrains that path only.  The analysis is
             # path-sensitive and a join covers the rows selected on any path
@@ -2973,6 +3132,8 @@ class _FunctionAnalyzer:
             pass
         else:
             return None
+        for clauses, _ in state.variants:
+            clauses.extend(state.conds[previous:])
         return state
 
     @staticmethod
@@ -3097,7 +3258,7 @@ class _FunctionAnalyzer:
         if not fallthrough:
             self._restore(base)
             return False
-        self._restore(self._merge_states(fallthrough))
+        self._restore(self._merge_states(fallthrough, split_queries=True))
         return True
 
     _NESTED_SCOPES = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
@@ -3426,6 +3587,9 @@ class _FunctionAnalyzer:
                 return
             selector = air.and_(*q.conds)
             effect = None
+            if q.variants and not q.effect_emitted:
+                self._record_executed_query(value, q, line)
+                q.effect_emitted = True
             if not q.effect_emitted:
                 effect = self._emit(
                     q.terminal or "read", q.model, selector,
@@ -3897,6 +4061,13 @@ class _FunctionAnalyzer:
 
     def _substitute_pred(self, pred, bound):
         """Instantiate helper parameters; unresolved terms widen the predicate."""
+        if isinstance(pred, _AssumedPredicate):
+            part = self._substitute_pred(pred.predicate, bound)
+            return _AssumedPredicate(part, pred.symbol) if isinstance(part, dict) else part
+        if isinstance(pred, _KeyPredicate):
+            keys = [self.term(bound.get(k["param"])) if "param" in k else k for k in pred.keys]
+            part = self._substitute_pred(dict(pred), bound)
+            return _KeyPredicate(part, keys) if isinstance(part, dict) and all(keys) else True
         if pred is True or pred is False:
             return pred
         (kind, value), = pred.items()
@@ -3967,6 +4138,9 @@ class _FunctionAnalyzer:
         # A condition whose helper-parameter terms cannot be expressed here widens to True.
         conds = [self._substitute_pred(c, bound) for c in state.conds]
         state.conds = [c for c in conds if c is not True]
+        state.variants = [([self._substitute_pred(c, bound) for c in clauses],
+                           [self._substitute_pred(g, bound) for g in guards])
+                          for clauses, guards in state.variants]
         state.key_origins = [self._resolve_key(k, bound) for k in state.key_origins]
         state.executed = False
         state.effect_emitted = False
@@ -4008,7 +4182,10 @@ class _FunctionAnalyzer:
                          self.rows[bound[name].id]["line"])))
             for name, role in roles if role.startswith("row:")))
         # A complete shallow summary may still exceed a deeper caller's remaining budget.
-        cache_key = (qualified, tuple(sorted(roles)), skip_first, seeds, self.principal_chain)
+        services = {name: binding for name, actual in bound.items()
+                    if (binding := self._initialized_service(actual))}
+        cache_key = (qualified, tuple(sorted(roles)), skip_first, seeds, self.principal_chain,
+                     tuple(sorted(services.items())))
         caches = (self.index.summary_cache, self.index.depth_truncated_summary_cache,
                   self.index.cycle_truncated_summary_cache)
         analysis = self._cached_analysis(cache_key, *caches)
@@ -4021,6 +4198,7 @@ class _FunctionAnalyzer:
                 analyze_dependencies=False,
             )
             child.principal_chain = self.principal_chain
+            child.bound_services = services
             child.owner_class = ref.owner_class
             if ref.owner_class:
                 child.db_vars.update({"self.session", "self.db"})
@@ -5074,6 +5252,11 @@ class _FunctionAnalyzer:
 
     def _record_executed_query(self, call, query, line):
         self._mark_spine(call)
+        if query.variants and not query.effect_emitted:
+            for clauses, guards in query.variants:
+                self._emit(query.terminal or "read", query.model, air.and_(*clauses),
+                           [*self.global_guards, *guards], line)
+            return None  # no single read represents the result
         if not query.effect_emitted:
             effect = self._emit(query.terminal or "read", query.model, air.and_(*query.conds),
                                 list(self.global_guards), line)

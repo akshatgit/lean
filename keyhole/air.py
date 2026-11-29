@@ -149,9 +149,13 @@ class Effect:
     assumed_from: str | None = None   # summary name if this effect came from an LLM summary
     helper_site: tuple | None = field(default=None, compare=False)
 
+    uses_assumed_guard: bool = False
+
     def to_json(self) -> dict:
         d = {"kind": self.kind, "resource": self.resource,
              "selector": self.selector, "guards": self.guards, "line": self.line}
+        if self.uses_assumed_guard:
+            d["uses_assumed_guard"] = True
         if self.assumed_from:
             d["assumed_from"] = self.assumed_from
         return d
