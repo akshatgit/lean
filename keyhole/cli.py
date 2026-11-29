@@ -39,7 +39,7 @@ def _load(args):
             include_tests=getattr(args, "include_tests", False),
             policy=policy,
             assumptions=assumptions,
-            **{k: getattr(args, k) for k in ("bindings", "pyright", "pyright_python") if getattr(args, k, None)},
+            **{k: getattr(args, k) for k in ("bindings", "pyright", "pyright_python", "certs") if getattr(args, k, None) is not None},
         )
     except SyntaxError as exc:
         raise SystemExit(f"Cannot parse {exc.filename}:{exc.lineno} with Python "
@@ -141,6 +141,37 @@ def cmd_worklist(args) -> int:
         Path(args.out).write_text(output)
     else:
         print(output)
+    return 0
+
+
+def cmd_certify(args, backend=None):
+    from . import certs
+    from .backends import CommandBackend, FakeBackend
+    import os
+
+    args.certs = False  # Reopen residuals and previously certified hubs for drafting.
+    repo, policy, endpoints = _load(args)
+    index = args._adapter.last_index
+    proof = certs.proof_context(index.purity)
+    data = worklist.build(check_endpoints(endpoints, policy), proof, top=args.limit, include_possible=True)
+    # Include repository wrappers even when a site or external leaf won the greedy tie.
+    data["greedy_cover"] = [row for row in data["targets"] if row["kind"] == "repository"]
+    packs = worklist.prompt_packs(data, proof, limit=args.limit)
+    directory = Path(args.out_dir) if args.out_dir else repo / ".keyhole" / "certs"
+    directory.mkdir(parents=True, exist_ok=True)
+    for pack in packs:
+        print(f"{pack['target']}  {len(pack['holes'])} holes")
+    if args.dry_run or not (args.backend or backend):
+        (directory / "packets.json").write_text(json.dumps(packs, indent=2))
+        print(f"Wrote {len(packs)} hub packets")
+        return 0
+    if backend is None:
+        backend = (FakeBackend(json.loads(os.environ.get("KEYHOLE_FAKE_RESPONSES", "{}")))
+                   if args.backend == "fake" else CommandBackend(args.backend, purpose="certify"))
+    results = certs.draft_packets(proof, packs, directory, backend, args.backend or "callable", proof.index.registry)
+    certs.update_assumptions(repo / ".keyhole" / "assumptions.yaml", results)
+    for cert in results:
+        print(f"{cert.id} {cert.status} {cert.symbol}")
     return 0
 
 
@@ -265,6 +296,7 @@ def main(argv=None) -> int:
             sp.add_argument("--format", choices=["text", "json", "sarif", "html"], default="text")
             sp.add_argument("--out")
             sp.add_argument("--pyright-python", metavar="PATH", help="target interpreter for Pyright imports")
+            sp.add_argument("--certs", metavar="DIR")
             sp.add_argument("--bindings", metavar="FILE")
             sp.add_argument("--pyright", nargs="?", const="basedpyright", metavar="EXECUTABLE")
             sp.add_argument("--air-dir", help="write each endpoint's AIR JSON here")
@@ -273,6 +305,16 @@ def main(argv=None) -> int:
             sp.add_argument("--fail-on", choices=["violation", "possible"], default="violation",
                             help="exit 1 on definite violations, or on possible violations too")
             sp.add_argument("-v", "--verbose", action="store_true")
+    certify = sub.add_parser("certify", help="verify hub discharge proposals against repository source")
+    certify.add_argument("repo")
+    certify.add_argument("--policy")
+    certify.add_argument("--bindings")
+    certify.add_argument("--pyright", nargs="?", const="basedpyright")
+    certify.add_argument("--pyright-python")
+    certify.add_argument("--backend", choices=("claude-cli", "codex", "fake"))
+    certify.add_argument("--limit", type=int, default=10)
+    certify.add_argument("--out-dir")
+    certify.add_argument("--dry-run", action="store_true")
     draft = sub.add_parser("summarize", help="draft source-backed guard summaries")
     draft.add_argument("repo")
     draft.add_argument("--backend", choices=("claude-cli", "codex", "fake"), default="claude-cli")
@@ -372,6 +414,8 @@ def main(argv=None) -> int:
         return cmd_scan(args)
     if args.cmd == "explain":
         return cmd_explain(args)
+    if args.cmd == "certify":
+        return cmd_certify(args)
     if args.cmd == "worklist":
         return cmd_worklist(args)
     if args.cmd == "review":

@@ -202,7 +202,8 @@ def parse_entry(raw) -> Assumption:
     if (symbol is None) == (site is None):
         _fail(entry_id, "target needs exactly one of symbol / site")
     if symbol is not None:
-        if not isinstance(symbol, str) or "." not in symbol or symbol.startswith(".") or " " in symbol:
+        if (not isinstance(symbol, str) or ("." not in symbol and symbol != "<logging>")
+                or symbol.startswith(".") or " " in symbol):
             _fail(entry_id, f"target.symbol must be a fully qualified dotted name, got {symbol!r}")
     else:
         _only_keys(entry_id, "target.site", site, _SITE_KEYS)
@@ -331,7 +332,7 @@ class AssumptionSet:
         self.resolved = True
 
 
-def canonical_dump(node) -> str:
+def canonical_node(node):
     """Position-free, docstring-free rendering of a definition (its decorators included)."""
     node = ast.parse(ast.unparse(node)).body[0]   # private copy; drops comments/positions
     for sub in ast.walk(node):
@@ -340,7 +341,11 @@ def canonical_dump(node) -> str:
                 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
                 and isinstance(body[0].value.value, str)):
             sub.body = body[1:] or [ast.Pass()]
-    return ast.dump(node, annotate_fields=True, include_attributes=False)
+    return node
+
+
+def canonical_dump(node) -> str:
+    return ast.dump(canonical_node(node), annotate_fields=True, include_attributes=False)
 
 
 def target_definitions(purity, symbol: str):
@@ -359,6 +364,18 @@ def target_definitions(purity, symbol: str):
     return None
 
 
+def closure_digest(purity, symbol, closure):
+    definitions = []
+    for name in closure:
+        nodes = target_definitions(purity, name)
+        if not nodes and name in purity.index.functions:
+            nodes = [purity.index.functions[name].node]
+        definitions.extend((name, canonical_dump(node)) for node in nodes or ())
+    defs = sorted(definitions)
+    return _sha({"schema": SCHEMA_VERSION, "semantics": SEMANTICS_VERSION,
+                 "kind": "repo-ast-closure", "root": symbol, "defs": defs})
+
+
 def fingerprint_target(purity, entry: Assumption):
     """(kind, sha256 | None).  None means the target cannot be found, so the entry can
     neither apply nor be reviewed."""
@@ -371,6 +388,8 @@ def fingerprint_target(purity, entry: Assumption):
         return "site", _sha({**header, "kind": "site", "callee": entry.site[1],
                              "function": sorted(canonical_dump(d) for d in defs)})
     defs = target_definitions(purity, entry.symbol)
+    if (defs or purity.is_logging_hub(entry.symbol)) and entry.kind == "effects":
+        return "repo-ast-closure", closure_digest(purity, entry.symbol, purity.resolved_closure(entry.symbol))
     if defs:
         return "repo-ast", _sha({**header, "kind": "repo-ast",
                                  "defs": sorted(canonical_dump(d) for d in defs)})

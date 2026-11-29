@@ -16,14 +16,15 @@ class FakeBackend:
 
 
 class CommandBackend:
-    def __init__(self, name):
+    def __init__(self, name, *, purpose=None):
         self.name = name
+        self.purpose = purpose
 
     def __call__(self, call, prompt):
         command = (["claude", "-p", "--output-format", "json", "--tools", ""]
                    if self.name == "claude-cli" else
                    ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"])
-        if call in {"policy", "refine"}:
+        if call in {"policy", "refine"} or self.purpose == "certify":
             if self.name == "claude-cli":
                 command.extend(["--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"])
             else:
@@ -39,7 +40,13 @@ class CommandBackend:
             if not isinstance(envelope, dict) or not isinstance(envelope.get("result"), str):
                 raise ValueError("Claude response requires a JSON string in result")
             answer = envelope["result"]
-        return _first_json_object(answer)
+        try:
+            return _first_json_object(answer)
+        except ValueError:
+            if self.purpose != "certify":
+                raise
+            import yaml
+            return yaml.safe_load(answer.strip().removeprefix("```yaml").removesuffix("```"))
 
 
 def _first_json_object(text):

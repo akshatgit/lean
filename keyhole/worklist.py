@@ -51,6 +51,8 @@ def build(results, purity=None, top: int = 25, *, include_possible: bool = False
         per_endpoint[key] = sets
 
     def kind(target: str) -> str:
+        if target == "<logging>":
+            return "repository"
         if target.startswith("<"):
             return "untargeted"
         if " :: " in target:
@@ -150,7 +152,8 @@ def text(worklist: dict, top: int = 25) -> str:
 def prompt_packs(worklist: dict, purity, limit: int = 25) -> list:
     """One self-contained packet per target for the drafting step (phase B): what the
     target is, its source if we have it, where it is called, and what it blocks."""
-    from .assumptions import target_definitions
+    from .assumptions import canonical_node, target_definitions
+    from .discharge import MENU
 
     packs = []
     wanted = [step["target"] for step in worklist["greedy_cover"]][:limit]
@@ -158,11 +161,16 @@ def prompt_packs(worklist: dict, purity, limit: int = 25) -> list:
     for target in wanted:
         item = by_target[target]
         source = None
+        closure, holes = [], []
         if purity is not None and item["kind"] == "repository":
-            defs = target_definitions(purity, target) or []
-            source = "\n\n".join("\n".join(ast.unparse(d).splitlines()[:80]) for d in defs[:4])
+            closure, holes = purity.symbol_holes(target)
+            defs = target_definitions(purity, target) or [d for sym in closure
+                    for d in target_definitions(purity, sym) or ()]
+            source = "\n\n".join("\n".join(ast.unparse(canonical_node(d)).splitlines()[:80]) for d in defs[:4])
         packs.append({
             "target": target, "kind": item["kind"], "reasons": item["reasons"],
+            "closure_symbols": closure, "holes": [hole.packet() for hole in holes],
+            "discharge_menu": sorted({MENU[h.kind] for h in holes if h.kind in MENU}),
             "source_excerpt": source, "call_sites": item["call_sites"],
             "blocked_endpoints": item["blocked_endpoints"][:50],
             "endpoints_present": item["endpoints_present"],

@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import ast
 import builtins as _builtins
+from dataclasses import dataclass
 
 from importlib.resources import files
 from types import SimpleNamespace
@@ -388,8 +389,23 @@ class _Ctx:
             self.bindings[name] = keep
 
 
+@dataclass(frozen=True)
+class Hole:
+    site: str
+    enclosing: str
+    expr: str
+    kind: str
+    detail: tuple[tuple[str, str], ...] = ()
+
+    def packet(self):
+        return dict(site=self.site, enclosing=self.enclosing, expr=self.expr,
+                    kind=self.kind, detail=dict(self.detail))
+
+
 class Purity:
     def __init__(self, index, models: set[str], policy=None, assumptions=None):
+        self.certified_functions = set()
+        self.certified_logging = False
         self.receiver_types = None
         self.suppressed_lines = {}
         self.index = index
@@ -832,7 +848,14 @@ class Purity:
             self._ctor_cache[q] = (False, frozenset())
         return ok
 
-    def _class_ctor_free(self, q: str) -> bool:
+    @staticmethod
+    def _construction_method(item):
+        return item.name in CONSTRUCTION_METHODS or any(
+            any(tag in (dotted(d.func if isinstance(d, ast.Call) else d) or "").lower()
+                for tag in ("validator", "serializer", "computed", "default"))
+            for d in item.decorator_list)
+
+    def _class_ctor_free(self, q: str, *, check_methods=True) -> bool:
         ancestors = self._ancestors(q)
         if ancestors is None:
             return False
@@ -850,11 +873,8 @@ class Purity:
                     return False
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    runs_at_construction = item.name in CONSTRUCTION_METHODS or any(
-                        any(tag in (dotted(d.func if isinstance(d, ast.Call) else d) or "").lower()
-                            for tag in ("validator", "serializer", "computed", "default"))
-                        for d in item.decorator_list)
-                    if runs_at_construction and not self.function_free(module, item, node.name):
+                    if check_methods and self._construction_method(item) and not self.function_free(
+                            module, item, node.name):
                         return False
                     continue
                 if isinstance(item, ast.ClassDef):
@@ -1661,6 +1681,8 @@ class Purity:
 
     def function_free(self, module: str, fn, owner_class: str | None = None) -> bool:
         """True only if no call reachable from fn's body can touch the database."""
+        if fn in self.certified_functions:
+            return True
         key = id(fn)
         if key in self._free_cache:
             ok, deps = self._free_cache[key]
@@ -1994,6 +2016,11 @@ class Purity:
         """A log call runs every installed handler/filter/formatter.  If the repository
         defines one (a subclass of something in `logging`), all of its methods must be
         effect-free, otherwise logging itself may write to the database."""
+        if self.certified_logging:
+            return True
+        if getattr(self, "residual_logging", None):
+            self._note({self.residual_logging.key})
+            return True
         cached = self.__dict__.get("_loggers_free_cache")
         if cached is not None:
             self._note(cached[1])
@@ -2003,12 +2030,7 @@ class Purity:
     def _loggers_free_compute(self) -> bool:
         self._deps.append(set())
         ok = True
-        roots = [base for base in self.subclasses if base.startswith(("logging.", "structlog."))]
-        classes = set()
-        for base in roots:
-            for sub in self.subclasses[base]:
-                classes |= {sub, *self._descendants(sub)}
-        for cls in sorted(classes):
+        for cls in sorted(self.logging_classes()):
             module, node = self.class_defs[cls]
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -2164,6 +2186,197 @@ class Purity:
             return self._method_defs(base[1], func.attr) or None
         return None
 
+    def logging_classes(self):
+        return {cls for base in self.subclasses if base.startswith(("logging.", "structlog."))
+                for cls in self._descendants(base)}
+
+    def is_logging_hub(self, symbol):
+        return symbol == "<logging>" or (symbol.startswith(("logging.", "structlog."))
+                                         and symbol in self.subclasses and symbol not in self.class_defs)
+
+    def _symbol_roots(self, symbol):
+        if self.is_logging_hub(symbol):
+            return self.logging_classes()
+        owner, _, name = symbol.rpartition(".")
+        if owner in self.class_defs:
+            return {f"{m}.{c}.{n.name}" for m, n, c in self._method_defs_all(owner, name) or ()} or {symbol}
+        return {symbol}
+
+    def _closure(self, roots, local_refs=None):
+        seen = set()
+        pending = list(roots)
+        included_logging = False
+        while pending:
+            symbol = pending.pop()
+            if symbol in seen:
+                continue
+            if symbol in self.class_defs:
+                seen.add(symbol)
+                for cls in self._ancestors(symbol) or [symbol]:
+                    _, node = self.class_defs[cls]
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            if symbol in roots or self._construction_method(item):
+                                pending.append(f"{cls}.{item.name}")
+                            continue
+                        for sub in ast.walk(item):
+                            if isinstance(sub, ast.keyword) and sub.arg in {"factory", "default_factory"}:
+                                callback = self.identity(self.module_ctx(self.class_defs[cls][0]), sub.value)
+                                if callback and callback[0] in {"class", "func"}:
+                                    pending.append(callback[1])
+                        if isinstance(item, ast.AnnAssign):
+                            typ = self.ann_type(self.module_ctx(self.class_defs[cls][0]), item.annotation)
+                            if typ and typ[0] == "inst":
+                                pending.append(typ[1])
+                continue
+            ref = (local_refs or {}).get(symbol) or self.index.functions.get(symbol)
+            if ref is None:
+                continue
+            seen.add(symbol)
+            ctx = self.ctx_for(ref.module, ref.node, ref.owner_class)
+            if ctx.owner:
+                overrides = self._method_defs_all(ctx.owner, ref.node.name) or []
+                pending.extend(f"{m}.{c}.{n.name}" for m, n, c in overrides)
+            scopes = [(ctx, stmt) for stmt in ref.node.body]
+            scopes.extend((self.module_ctx(ref.module), d) for d in ref.node.decorator_list)
+            for scope, stmt in scopes:
+                for call in ast.walk(stmt):
+                    if not isinstance(call, ast.Call):
+                        continue
+                    ident = self.identity(scope, self._callee(scope, call))
+                    if ident and ident[0] == "class":
+                        pending.append(ident[1])
+                    func = call.func
+                    if (not included_logging and isinstance(func, ast.Attribute)
+                            and self.etype(scope, func.value) == ("logger",)):
+                        # External logger dispatch invokes repository hooks. Walk the
+                        # methods even if a class was already visited as a constructor.
+                        included_logging = True
+                        for cls in self.logging_classes():
+                            pending.append(cls)
+                            pending.extend(f"{cls}.{m.name}" for m in self.class_defs[cls][1].body
+                                           if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)))
+                    if (scope.owner and isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call)
+                            and self.identity(scope, func.value.func) == ("builtin", "super")):
+                        pending.extend(f"{m}.{c}.{n.name}" for m, n, c in
+                                       self._method_defs_all(scope.owner, func.attr) or ())
+                    for arg in [*call.args, *(k.value for k in call.keywords)]:
+                        callback = self.identity(scope, arg)
+                        if callback and callback[0] == "func":
+                            pending.append(callback[1])
+                    for m, n, c in self.dispatch_targets(scope, call) or ():
+                        pending.append(".".join(filter(None, (m, c, n.name))))
+        return sorted(seen)
+
+    def resolved_closure(self, symbol):
+        return self._closure(self._symbol_roots(symbol))
+
+    def _needs_decorator_check(self, module, fn, owner):
+        return not self._decorators_ok(module, fn, owner) or any(
+            isinstance(d, ast.Call) and self.identity(self.module_ctx(module), d.func)
+            in {("ext", "functools.lru_cache"), ("ext", "functools.cache")} for d in fn.decorator_list)
+
+    def _call_hole(self, ctx, call):
+        func = call.func
+        ident = self.identity(ctx, self._callee(ctx, call))
+        if self._kernel_call(ctx, call) or self.index.direct_db_call(call, self._db_like_names(ctx)):
+            return "db_kernel", {}
+        if ident in (("ext", "importlib.import_module"), ("builtin", "__import__"),
+                     ("ext", "builtins.__import__")):
+            return "dynamic_import", {"callee": ident[1]}
+        if ident == ("ext", "typing.get_type_hints"):
+            return "annotation_eval", {"callee": ident[1]}
+        targets = self.dispatch_targets(ctx, call)
+        if targets:
+            for m, n, c in targets:
+                if self._needs_decorator_check(m, n, c):
+                    return "decorated_call", {"callee": ".".join(filter(None, (m, c, n.name))),
+                                              "decorators": ", ".join(map(ast.unparse, n.decorator_list))}
+            return None
+        if ident and ident[0] == "class" and self._class_ctor_free(ident[1], check_methods=False):
+            return None
+        if self.call_free(ctx, call):
+            return None
+        if isinstance(func, ast.Call) and self.identity(ctx, func.func) == ("builtin", "getattr"):
+            if len(func.args) == 2 and not func.keywords:
+                receiver = func.args[0]
+                return "dynamic_attr_call", {"receiver": ast.unparse(receiver),
+                                             "receiver_type": str(self.etype(ctx, receiver))}
+        if ident and ident[0] == "ext":
+            return "external_symbol", {"symbol": ident[1]}
+        if isinstance(func, ast.Attribute):
+            base = self.etype(ctx, func.value)
+            if base is None:
+                return "untyped_receiver", {"method": func.attr}
+            if base[0] == "inst":
+                classes = self._hierarchy(base[1])
+                if classes and not self._class_dynamic(classes) and not any(
+                        self._methods(cls, func.attr) for cls in classes):
+                    return "callable_attribute", {"attr": func.attr, "owner": base[1]}
+        return "other", {}
+
+    def _holes(self, closure, roots, seen, *, inspect_construction=True, local_refs=None):
+        holes = {}
+        for symbol in closure:
+            ref = (local_refs or {}).get(symbol) or self.index.functions.get(symbol)
+            if inspect_construction and not ref and symbol in self.class_defs and symbol in roots:
+                module, cls = self.class_defs[symbol]
+                structural = self._scoped(lambda: self._class_ctor_free(symbol, check_methods=False))[0]
+                if not structural:
+                    path = self.index.modules[module][0].relative_to(self.index.repo)
+                    site = f"{path}:{cls.lineno}:{cls.col_offset}"
+                    holes[site, "other", cls.name] = Hole(site, symbol, cls.name, "other")
+            if not ref or ref.node in seen:
+                continue
+            seen.add(ref.node)
+            ctx = self.ctx_for(ref.module, ref.node, ref.owner_class)
+
+            def emit(node, kind, detail):
+                expr = ast.unparse(node)
+                site = f"{ref.file}:{node.lineno}:{node.col_offset}"
+                hole = Hole(site, symbol, expr[:512], kind, tuple(sorted(detail.items())))
+                holes[site, kind, hole.expr] = hole
+
+            root_method = symbol in roots or symbol.rpartition(".")[0] in closure
+            if root_method and self._needs_decorator_check(ref.module, ref.node, ref.owner_class):
+                emit(ref.node.decorator_list[0], "decorated_call",
+                     {"callee": symbol, "decorators": ", ".join(map(ast.unparse, ref.node.decorator_list))})
+            registry = getattr(self.index, "registry", None)
+            if registry and registry.bindings and symbol in registry.guarded_forward:
+                guard = registry.guarded_forward[symbol][3]
+                emit(guard.test, "branch_on_binding", {})
+            for stmt in ref.node.body:
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Call):
+                        failure = self._call_hole(ctx, node)
+                        if failure:
+                            emit(node, *failure)
+                    elif isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(
+                            node.ctx, (ast.Store, ast.Del)) and not self.store_free(ctx, node):
+                        base = self.etype(ctx, node.value)
+                        mapped = base and base[0] == "inst" and self._may_be_model_instance(base[1])
+                        emit(node, "db_kernel" if mapped else "other", {})
+                    elif isinstance(node, (ast.Global, ast.Nonlocal)) or (
+                            isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names)):
+                        emit(node, "other", {})
+                    elif isinstance(node, ast.If) and registry and any(
+                            registry.lookup(ctx, c) for c in ast.walk(node.test) if isinstance(c, ast.Call)):
+                        emit(node.test, "branch_on_binding", {})
+        return [holes[key] for key in sorted(holes)]
+
+    def function_holes(self, module, fn, owner_class=None, *, _seen=None):
+        symbol = ".".join(filter(None, (module, owner_class, fn.name)))
+        roots = self._symbol_roots(symbol)
+        file = str(self.index.modules[module][0].relative_to(self.index.repo))
+        local = {symbol: SimpleNamespace(module=module, node=fn, file=file, owner_class=owner_class)}
+        return self._holes(self._closure(roots, local), roots, set() if _seen is None else _seen,
+                           local_refs=local)
+
+    def symbol_holes(self, symbol):
+        roots = self._symbol_roots(symbol)
+        closure = self._closure(roots)
+        return closure, self._holes(closure, roots, set(), inspect_construction=not self.is_logging_hub(symbol))
+
     def receiver_is_class_object(self, ctx: _Ctx, call: ast.Call) -> bool:
         func = call.func
         if not isinstance(func, ast.Attribute):
@@ -2199,6 +2412,8 @@ class Purity:
 
     def _db_like_names(self, ctx: _Ctx) -> set[str]:
         """Parameters of the enclosing function that hold a database handle."""
+        if hasattr(ctx, "db_names"):
+            return ctx.db_names
         fn = ctx.fn
         if fn is None or not hasattr(fn, "args"):
             return set()
@@ -2206,8 +2421,20 @@ class Purity:
         a = fn.args
         for arg in [*a.posonlyargs, *a.args, *a.kwonlyargs]:
             ann = (dotted(arg.annotation) or "").lower() if arg.annotation is not None else ""
-            if arg.arg in {"db", "session"} or "session" in ann:
+            annotation = arg.annotation
+            if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+                try:
+                    annotation = ast.parse(annotation.value, mode="eval").body
+                except SyntaxError:
+                    annotation = None
+            session_type = annotation and any(
+                ident and ident[0] == "ext" and ident[1].split(".")[0] in {"sqlalchemy", "sqlmodel"}
+                and ident[1].split(".")[-1] in {"Session", "AsyncSession"}
+                for n in ast.walk(annotation) if isinstance(n, (ast.Name, ast.Attribute))
+                for ident in [self.identity(self.module_ctx(ctx.module), n)])
+            if arg.arg in {"db", "session"} or "session" in ann or session_type:
                 out.add(arg.arg)
+        ctx.db_names = out
         return out
 
     def declaration_for(self, ctx: _Ctx, call: ast.Call, dangerous=frozenset()):
@@ -2256,6 +2483,8 @@ class Purity:
 
     def call_target(self, ctx: _Ctx, call: ast.Call) -> str:
         """What an assumption has to name to cover this call."""
+        if isinstance(call.func, ast.Attribute) and self.etype(ctx, call.func.value) == ("logger",):
+            return "<logging>"
         return self.call_symbol(ctx, call) or (
             f"{self.enclosing_symbol(ctx)} :: {ast.unparse(call.func)}")
 
@@ -2298,31 +2527,34 @@ class Purity:
     def irrelevance_refusal(self, ctx: _Ctx, call: ast.Call, key: str, dangerous=frozenset()):
         """Why a "this call touches no data" claim must NOT apply at this call site, or
         None when it may.  Shared by policy ignore_calls and `effects: []` assumptions."""
+        return next((reason for _, reason in self.irrelevance_objections(ctx, call, key, dangerous)), None)
+
+    def irrelevance_objections(self, ctx, call, key, dangerous=frozenset()):
+        """Independent source, handle and callback contradictions for a no-effects claim."""
         for module, node, cls in (self.dispatch_targets(ctx, call) or []):
             ref = SimpleNamespace(module=module, node=node, file="",
                                   owner_class=cls.rsplit(".", 1)[-1] if cls else None)
             if self.index.function_may_touch_db(ref):
-                return f"{key} is declared data-irrelevant but visibly reads or writes the database"
+                yield "R4", f"{key} is declared data-irrelevant but visibly reads or writes the database"
         bad = set(dangerous) | self._db_like_names(ctx)
         func = self._callee(ctx, call)
         if isinstance(func, ast.Attribute):
             recv = dotted(func.value)
             if recv and (recv in bad or recv.split(".")[0] in bad):
-                return f"{key} is called on a database handle, live query or tracked row"
+                yield "R2", f"{key} is called on a database handle, live query or tracked row"
         for kw in call.keywords:
             if kw.arg in HIGHER_ORDER_KW and not isinstance(kw.value, ast.Constant):
-                return f"{key} is handed a callback ({kw.arg}=)"
+                yield "R3", f"{key} is handed a callback ({kw.arg}=)"
         for value in [*call.args, *(kw.value for kw in call.keywords)]:
             for node in ast.walk(value):
                 if isinstance(node, ast.Lambda):
-                    return f"{key} is handed a callable"
+                    yield "R3", f"{key} is handed a callable"
                 if not isinstance(node, ast.Name):
                     continue
                 if node.id in bad:
-                    return f"{key} is handed {node.id} (a database handle, live query or tracked row)"
+                    yield "R2", f"{key} is handed {node.id} (a database handle, live query or tracked row)"
                 if node.id in self.models:
-                    return f"{key} is handed the model class {node.id}"
+                    yield "R2", f"{key} is handed the model class {node.id}"
                 ident = self.identity(ctx, node)
                 if ident and ident[0] in ("func", "localfn"):
-                    return f"{key} is handed a callable ({node.id})"
-        return None
+                    yield "R3", f"{key} is handed a callable ({node.id})"

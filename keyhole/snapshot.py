@@ -138,6 +138,20 @@ def collect(repo, seeds):
     return rows, overrides
 
 
+@lru_cache(maxsize=None)
+def _frame_names(path):
+    names = {}
+    def visit(node, prefix):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            prefix = (*prefix, node.name)
+            line = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            names[line] = ".".join(prefix)
+        for child in ast.iter_child_nodes(node):
+            visit(child, prefix)
+    visit(ast.parse(path.read_bytes()), ())
+    return names
+
+
 async def worker(config):
     repo = Path(config["repo"])
     sys.path[:0] = config["roots"]
@@ -163,6 +177,24 @@ async def worker(config):
 
     type(os.environ).__getitem__ = track
     module, _, attr = config["entry"].partition(":")
+    db_stack_symbols = set()
+    try:
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+    except ImportError:
+        pass
+    else:
+        @event.listens_for(Engine, "before_cursor_execute")
+        def record_sql(*_args):
+            for frame in inspect.stack(context=0):
+                path = Path(frame.filename).resolve()
+                module = config["modules"].get(str(path))
+                if module:
+                    code = frame.frame.f_code
+                    name = getattr(code, "co_qualname", None) or _frame_names(path).get(code.co_firstlineno)
+                    if name:
+                        db_stack_symbols.add(f"{module}.{name.split('.<locals>.')[0]}")
+
     target = importlib.import_module(module)
     if attr:
         target = getattr(target, attr)
@@ -183,7 +215,7 @@ async def worker(config):
     result = dict(settings_sha256=settings, schema=1, profile=config["profile"], entrypoint=config["entry"],
                   timestamp=datetime.now(timezone.utc).isoformat(), python=platform.python_version(),
                   dependencies={d.metadata["Name"]: d.version for d in importlib.metadata.distributions()},
-                  env_sha256=reads, dependency_overrides=overrides, registries=rows)
+                  db_stack_symbols=sorted(db_stack_symbols), env_sha256=reads, dependency_overrides=overrides, registries=rows)
     Path(config["result"]).write_text(json.dumps(result))
 
 
@@ -193,8 +225,10 @@ def capture(args):
     repo = Path(args.repo).resolve()
     roots = {repo}
     entries = []
+    modules = {}
     for p in _python_files(repo):
         module = _module_name(repo, p)
+        modules[str(p.resolve())] = module
         depth = len(module.split(".")) - int(p.name != "__init__.py")
         if depth or (args.entrypoint and module == args.entrypoint.partition(":")[0]):
             roots.add(p.parents[depth])
@@ -208,7 +242,7 @@ def capture(args):
     with tempfile.TemporaryDirectory(prefix="keyhole-startup-") as tmp:
         base = Path(tmp)
         result = base / "result.json"
-        config = dict(repo=str(repo), entry=entry, roots=sorted(map(str, roots)), result=str(result), profile=args.profile)
+        config = dict(repo=str(repo), entry=entry, modules=modules, roots=sorted(map(str, roots)), result=str(result), profile=args.profile)
         env = dict(PATH=os.defpath, HOME=tmp, TMPDIR=tmp, XDG_CACHE_HOME=tmp,
                    DATABASE_URL=f"sqlite:///{tmp}/snapshot.db", PYTHONDONTWRITEBYTECODE="1",
                    HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",

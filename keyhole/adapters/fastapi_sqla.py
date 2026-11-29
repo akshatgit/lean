@@ -527,6 +527,21 @@ class _RepoIndex:
         matches = self.methods_by_name.get(method, [])
         return matches[0] if len(matches) == 1 else None
 
+    def direct_db_call(self, call, db_names):
+        name = _dotted(call.func) or ""
+        receiver = name.partition(".")[0]
+        method = name.rpartition(".")[2]
+        model_arg = any((_dotted(arg) or "").partition(".")[0] in self.models for arg in call.args)
+        if method in {"select", "delete", "update"} and model_arg:
+            return True
+        if receiver in db_names | {"db", "session"} and method in {
+                "get", "exec", "execute", "scalars", "scalar", "add", "add_all", "delete"}:
+            return True
+        if isinstance(call.func, ast.Attribute) and method not in {"isinstance", "issubclass"}:
+            return model_arg or any((_dotted(kw.value) or "").partition(".")[0] in self.models
+                                    for kw in call.keywords)
+        return False
+
     def function_may_touch_db(self, ref: _FunctionRef, seen=None) -> bool:
         qualified = ".".join(x for x in (ref.module, ref.owner_class, ref.node.name) if x)
         if qualified in self.relevance_cache:
@@ -543,25 +558,7 @@ class _RepoIndex:
         }
         for call in (node for node in ast.walk(ref.node) if isinstance(node, ast.Call)):
             name = _dotted(call.func) or ""
-            short = name.split(".")[-1]
-            receiver = name.split(".", 1)[0]
-            if short in {"select", "delete", "update"} and any(
-                (_dotted(arg) or "").split(".", 1)[0] in self.models for arg in call.args
-            ):
-                self.relevance_cache[qualified] = True
-                return True
-            if (receiver in db_names or receiver.split(".")[-1] in {"db", "session"}) and short in {
-                "get", "exec", "execute", "scalars", "scalar", "add", "add_all", "delete"
-            }:
-                self.relevance_cache[qualified] = True
-                return True
-            # A mapped model class handed to a method call (`s.get(Doc, id)`,
-            # `conn.query(Doc)`) is a database access whatever the handle is called --
-            # the session may come from a factory under any name.  Plain type tests
-            # (isinstance/issubclass/type) are not.
-            if isinstance(call.func, ast.Attribute) and short not in {"isinstance", "issubclass"} \
-                    and any((_dotted(arg) or "").split(".", 1)[0] in self.models
-                            for arg in [*call.args, *(kw.value for kw in call.keywords)]):
+            if self.direct_db_call(call, db_names):
                 self.relevance_cache[qualified] = True
                 return True
             child = self.resolve_function(ref.module, name, owner_class=ref.owner_class)
@@ -771,7 +768,7 @@ class FastAPISQLAlchemyAdapter:
         return 0.0
 
     def extract(self, repo: Path, summaries: dict, *, include_tests: bool = False, policy=None,
-                assumptions=None, bindings=None, pyright=None, pyright_python=None) -> list:
+                assumptions=None, bindings=None, pyright=None, pyright_python=None, certs=None) -> list:
         parsed = []
         for p in _python_files(repo, include_tests=include_tests):
             parsed.append((p, ast.parse(p.read_bytes(), filename=str(p))))
@@ -783,6 +780,9 @@ class FastAPISQLAlchemyAdapter:
         if pyright:
             from .receiver_types import probe
             index.purity.receiver_types = probe(index, [], pyright, pyright_python)
+        from ..certs import admit
+        admit(index, certs if certs is not None else repo / ".keyhole" / "certs",
+              getattr(index.registry, "db_stack_symbols", ()))
         return self._extract_routes(repo, parsed, models, summaries, policy, index)
 
     def _extract_routes(self, repo, parsed, models, summaries, policy, index):

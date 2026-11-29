@@ -950,6 +950,10 @@ def load_bindings(index, path):
     data = yaml.safe_load(Path(path).read_text())
     if data["schema"] != 1:
         raise ValueError("unsupported bindings schema")
+    symbols = data.get("db_stack_symbols", [])
+    if not isinstance(symbols, list) or not all(isinstance(name, str) for name in symbols):
+        raise ValueError("db_stack_symbols must be a list of qualified names")
+    index.registry.db_stack_symbols = set(symbols)
     for name, ref in index.functions.items():
         node = ref.node
         if (node.decorator_list or not node.body or isinstance(node, ast.AsyncFunctionDef)
