@@ -21,3 +21,6 @@ include = ["keyhole*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+keyhole = ["POLICY_GENERATION.md", "adapters/neutral.yaml"]

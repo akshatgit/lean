@@ -1,0 +1,322 @@
+"""Value provenance for the FastAPI adapter: where a lookup key, or a returned value,
+comes from.  Used for two things, both deliberately narrow:
+
+1. Configuration keys.  A field of a pydantic `BaseSettings` object is server
+   configuration.  `ConfigIndex` decides, once per repository, which settings fields are
+   never written from code outside their own class (no attribute store, `setattr`,
+   constructor keyword or `**` splat, `model_copy(update=...)` or `model_validate`), so
+   the adapter can name them as `config:<Class>.<FIELD>` terms instead of dropping them.
+
+2. Caller rows.  An origin says what a value is, on the current path:
+
+     ("none",)                      the literal None
+     ("caller", eids, principal)    a row read by a credential- or config-keyed lookup
+                                    (one of the read effects `eids`), or, if `principal`,
+                                    the function's principal argument itself
+     ("callers", eids)              a result list of such a lookup
+     ("struct", cls, fields)        a plain repository object built as cls(k=v, ...)
+     ("secret",)                    a raw request credential (API key, bearer token)
+     ("cred",)                      a server-verified identity value (verified JWT claims,
+                                    a column of a caller row)
+     ("config",)                    a server configuration value
+     ("params", names)              one of this helper's parameters, unchanged or through
+                                    a credential-preserving transform (hash, encode)
+     ("rowfield", pairs)            a column of a row whose read is keyed by helper
+                                    parameters (pairs of (param, column)); verified once
+                                    those resolve to a credential or config value
+
+   A "caller" origin only says which reads the row may come from; it is the caller's
+   row only if each of those reads is keyed by a credential or config value, which is
+   checked where the identity is used (the principal-dependency boundary).
+
+   Unknown is None.  `join` is the path merge: a name or return keeps an origin only if
+   every path agrees on its kind; anything else is unknown.
+"""
+from __future__ import annotations
+
+import ast
+
+NONE = ("none",)
+SECRET = ("secret",)
+CRED = ("cred",)
+CONFIG = ("config",)
+
+BASE_SETTINGS = {
+    "pydantic_settings.BaseSettings", "pydantic_settings.main.BaseSettings",
+    "pydantic.BaseSettings", "pydantic.v1.BaseSettings", "pydantic.env_settings.BaseSettings",
+}
+# fastapi.security request-credential extractors (and their repository subclasses).
+SECURITY_SCHEMES = {
+    "fastapi.security.APIKeyHeader", "fastapi.security.APIKeyQuery", "fastapi.security.APIKeyCookie",
+    "fastapi.security.OAuth2PasswordBearer", "fastapi.security.OAuth2AuthorizationCodeBearer",
+    "fastapi.security.HTTPBearer", "fastapi.security.api_key.APIKeyHeader",
+    "fastapi.security.api_key.APIKeyQuery", "fastapi.security.api_key.APIKeyCookie",
+    "fastapi.security.oauth2.OAuth2PasswordBearer", "fastapi.security.http.HTTPBearer",
+}
+JWT_DECODERS = {"jwt.decode", "jose.jwt.decode", "jwt.api_jwt.decode"}
+HASHES = {"hashlib.sha256", "hashlib.sha512", "hashlib.sha384", "hashlib.sha224", "hashlib.sha1",
+          "hashlib.md5", "hashlib.blake2b", "hashlib.blake2s", "hashlib.sha3_256", "hashlib.sha3_512"}
+# Columns that hold a secret: a lookup by a raw request credential on one of them selects
+# the credential holder's row (the requester must know the secret).
+SECRET_COLUMNS = {"api_key", "token", "access_token", "refresh_token"}
+
+
+def secret_column(field: str) -> bool:
+    return field in SECRET_COLUMNS or (field.endswith("_hash") and field[:-5] in SECRET_COLUMNS)
+
+
+def server_side(ctx, fn, e, untrackable=frozenset(), depth=0) -> bool:
+    """e is computed only from `self`, module globals/imports, constants, and locals that
+    are themselves server-side (assigned from such values, or loop targets over such an
+    iterable): no parameter and no request value flows into it."""
+    if depth > 6:
+        return False
+    for node in ast.walk(e):
+        if isinstance(node, (ast.Lambda, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+            return False
+        if not isinstance(node, ast.Name) or isinstance(node.ctx, ast.Store):
+            continue
+        if node.id in untrackable:
+            return False
+        items = ctx.bindings.get(node.id)
+        if not items:
+            continue          # module global, import or builtin
+        for kind, payload in items:
+            if kind == "self" and node.id == ctx.self_name:
+                continue
+            if kind == "import":
+                continue
+            if kind == "assign" and payload[0] is not None and server_side(
+                    ctx, fn, payload[0], untrackable, depth + 1):
+                continue
+            if kind == "other" and fn is not None and _loop_target_server_side(
+                    ctx, fn, node.id, untrackable, depth):
+                continue
+            return False
+    return True
+
+
+def _loop_target_server_side(ctx, fn, name, untrackable, depth) -> bool:
+    """`name` is stored only as the target of `for ... in ITER` loops over server-side
+    iterables (and by nothing else)."""
+    loops, stores = 0, 0
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == name:
+            stores += 1
+        if isinstance(node, (ast.For, ast.AsyncFor)) and any(
+                isinstance(t, ast.Name) and t.id == name for t in ast.walk(node.target)):
+            if isinstance(node, ast.AsyncFor) or not server_side(ctx, fn, node.iter, untrackable, depth + 1):
+                return False
+            loops += 1
+    return loops > 0 and loops == stores
+
+
+def is_caller(o) -> bool:
+    return bool(o) and o[0] == "caller" and (bool(o[1]) or o[2])
+
+
+def join(a, b):
+    if a is None or b is None:
+        return None
+    if a == NONE:
+        return b
+    if b == NONE:
+        return a
+    if a[0] == b[0] == "caller":
+        return ("caller", a[1] | b[1], a[2] or b[2])
+    if a[0] == b[0] and a[0] in ("callers", "params", "rowfield"):
+        return (a[0], a[1] | b[1])
+    if a == b:
+        return a
+    if {a[0], b[0]} <= {"cred", "config"}:
+        return CRED
+    if a[0] == b[0] == "struct" and a[1] == b[1]:
+        fa, fb = dict(a[2]), dict(b[2])
+        fields = tuple(sorted((k, v) for k in fa.keys() & fb.keys()
+                              if (v := join(fa[k], fb[k])) is not None))
+        return ("struct", a[1], fields)
+    return None
+
+
+def join_all(origins):
+    out = NONE
+    for o in origins:
+        out = join(out, o)
+        if out is None:
+            return None
+    return out
+
+
+def key_of(origin, field: str):
+    """Key origin of an equality `row.field == value` whose value has `origin`."""
+    if origin is None:
+        return None
+    if origin in (CRED, CONFIG):
+        return origin
+    if origin == SECRET:
+        return CRED if secret_column(field) else None
+    if origin[0] == "params":
+        return ("params", frozenset((p, field) for p in origin[1]))
+    if origin[0] == "rowfield":
+        return ("params", origin[1])
+    return None
+
+
+def combine_keys(keys):
+    """Effect key origin from the key origins of its top-level selector conjuncts: one
+    credential/config-keyed conjunct suffices (a conjunction only narrows)."""
+    keys = [k for k in keys if k is not None]
+    if CRED in keys:
+        return CRED
+    if CONFIG in keys:
+        return CONFIG
+    pairs = frozenset().union(*(k[1] for k in keys if k[0] == "params")) if keys else frozenset()
+    return ("params", pairs) if pairs else None
+
+
+class ConfigIndex:
+    """Which settings fields can be named as configuration values (see module doc)."""
+
+    def __init__(self, index):
+        self.index = index
+        self.purity = index.purity
+        self.settings = {q for q in self.purity.class_defs if self._reaches_base_settings(q, set())}
+        self.poisoned_leaves: set[str] = set()     # written somewhere outside its class
+        self.poisoned_classes: set[str] = set()    # every field may be written
+        self.notes: list[str] = []
+        if self.settings:
+            for module, (_path, tree) in index.modules.items():
+                self._scan(module, tree)
+
+    def _reaches_base_settings(self, q, seen) -> bool:
+        if q in seen:
+            return False
+        seen.add(q)
+        for ident in self.purity.bases.get(q, []):
+            if ident is None:
+                continue
+            if ident[0] == "ext" and ident[1] in BASE_SETTINGS:
+                return True
+            if ident[0] == "class" and self._reaches_base_settings(ident[1], seen):
+                return True
+        return False
+
+    def family(self, q: str) -> set[str]:
+        out = {q} | self.purity._descendants(q)
+        todo = [q]
+        while todo:
+            for ident in self.purity.bases.get(todo.pop(), []):
+                if ident and ident[0] == "class" and ident[1] not in out:
+                    out.add(ident[1])
+                    todo.append(ident[1])
+        return {c for c in out if c in self.settings}
+
+    def _poison_class(self, q, why):
+        for c in self.family(q):
+            self.poisoned_classes.add(c)
+        self.notes.append(why)
+
+    def _scan(self, module, tree):
+        purity = self.purity
+
+        def visit(node, cls, fn):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.ClassDef):
+                    q = f"{module}.{child.name}" if cls is None and fn is None else None
+                    visit(child, q, None)
+                    continue
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visit(child, cls, child)
+                    continue
+                inside_settings = cls in self.settings
+                ctx = purity.ctx_for(module, fn, cls.rsplit(".", 1)[1] if cls else None) \
+                    if fn is not None else purity.module_ctx(module)
+                if isinstance(child, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
+                    targets = (child.targets if isinstance(child, (ast.Assign, ast.Delete))
+                               else [child.target])
+                    for target in targets:
+                        for sub in ast.walk(target):
+                            if isinstance(sub, ast.Attribute) and not isinstance(sub.ctx, ast.Load):
+                                if not (inside_settings and isinstance(sub.value, ast.Name)
+                                        and sub.value.id == ctx.self_name):
+                                    self.poisoned_leaves.add(sub.attr)
+                if isinstance(child, ast.Call):
+                    self._call(ctx, child, cls)
+                visit(child, cls, fn)
+
+        visit(tree, None, None)
+
+    def _settings_type(self, ctx, expr):
+        try:
+            t = self.purity.etype(ctx, expr)
+        except Exception:   # noqa: BLE001 - typing is best effort here
+            return None
+        return t[1] if t and t[0] == "inst" and t[1] in self.settings else None
+
+    def _call(self, ctx, call, cls):
+        purity = self.purity
+        func = call.func
+        ident = purity.identity(ctx, func)
+        if ident == ("builtin", "setattr") and len(call.args) >= 2:
+            name = call.args[1]
+            if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                self.poisoned_leaves.add(name.value)
+                return
+            target = call.args[0]
+            q = (cls if isinstance(target, ast.Name) and target.id == ctx.self_name and cls in self.settings
+                 else self._settings_type(ctx, target))
+            if q and len(call.args) == 3 and server_side(ctx, ctx.fn, call.args[2]):
+                # e.g. copying os.environ into the settings at startup: whatever field is
+                # set, its value is still server-side.
+                self.notes.append(f"setattr with a computed name on {q} from a server-side value "
+                                  f"({ast.unparse(call)[:80]})")
+                return
+            if q:
+                self._poison_class(q, f"setattr with a computed name on {q}")
+            return
+        if ident and ident[0] == "class" and ident[1] in self.settings:
+            for kw in call.keywords:
+                if kw.arg is None:
+                    self._poison_class(ident[1], f"{ident[1]}(**...) construction")
+                else:
+                    self.poisoned_leaves.add(kw.arg)
+            return
+        if isinstance(func, ast.Attribute):
+            base = purity.identity(ctx, func.value)
+            if (base and base[0] == "class" and base[1] in self.settings
+                    and func.attr in ("model_validate", "model_validate_json", "parse_obj", "model_construct",
+                                      "construct", "parse_raw")):
+                self._poison_class(base[1], f"{base[1]}.{func.attr}(...)")
+                return
+            if func.attr in ("model_copy", "copy"):
+                update = next((kw.value for kw in call.keywords if kw.arg == "update"), None)
+                if update is None:
+                    return
+                q = self._settings_type(ctx, func.value)
+                if isinstance(update, ast.Dict) and all(isinstance(k, ast.Constant) for k in update.keys):
+                    self.poisoned_leaves.update(str(k.value) for k in update.keys)
+                elif q:
+                    self._poison_class(q, f"{q}.{func.attr}(update=<computed>)")
+
+    def declared_field(self, q: str, leaf: str) -> bool:
+        """leaf is a declared data field of settings class q (class-level annotation or
+        assignment somewhere in its repository ancestry), and nothing in q's hierarchy
+        defines it as a method or property."""
+        if q not in self.settings or q in self.poisoned_classes or leaf in self.poisoned_leaves:
+            return False
+        hierarchy = self.purity._hierarchy(q)
+        if hierarchy is None:
+            return False
+        declared = False
+        for c in hierarchy:
+            _module, node = self.purity.class_defs[c]
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == leaf:
+                    return False
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) \
+                        and item.target.id == leaf:
+                    declared = True
+                if isinstance(item, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id == leaf for t in item.targets):
+                    declared = True
+        return declared

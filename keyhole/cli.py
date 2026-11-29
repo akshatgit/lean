@@ -39,6 +39,7 @@ def _load(args):
             include_tests=getattr(args, "include_tests", False),
             policy=policy,
             assumptions=assumptions,
+            **{k: getattr(args, k) for k in ("bindings", "pyright", "pyright_python") if getattr(args, k, None)},
         )
     except SyntaxError as exc:
         raise SystemExit(f"Cannot parse {exc.filename}:{exc.lineno} with Python "
@@ -231,6 +232,7 @@ def cmd_validate_policy(args) -> int:
         "principal_dependencies": sorted(policy.principal_dependencies),
         "principal_types": sorted(policy.principal_types),
         "trusted_helpers": sorted(policy.helper_guards),
+        "config_keyed": {res: sorted(kinds) for res, kinds in sorted(policy.config_keyed.items())},
     }, indent=2))
     return 0
 
@@ -238,6 +240,13 @@ def cmd_validate_policy(args) -> int:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="keyhole", description="Lean-verified IDOR detector")
     sub = p.add_subparsers(dest="cmd", required=True)
+    snap = sub.add_parser("snapshot", help="record a startup registry profile")
+    snap.add_argument("repo")
+    snap.add_argument("--profile", required=True)
+    snap.add_argument("--python", default=sys.executable)
+    snap.add_argument("--entrypoint", help="module:app or module:initializer")
+    snap.add_argument("--env", action="append", default=[])
+    snap.add_argument("--out", required=True)
     for name in ("scan", "explain"):
         sp = sub.add_parser(name)
         sp.add_argument("repo")
@@ -250,12 +259,37 @@ def main(argv=None) -> int:
         if name == "scan":
             sp.add_argument("--format", choices=["text", "json", "sarif", "html"], default="text")
             sp.add_argument("--out")
+            sp.add_argument("--pyright-python", metavar="PATH", help="target interpreter for Pyright imports")
+            sp.add_argument("--bindings", metavar="FILE")
+            sp.add_argument("--pyright", nargs="?", const="basedpyright", metavar="EXECUTABLE")
             sp.add_argument("--air-dir", help="write each endpoint's AIR JSON here")
             sp.add_argument("--include-tests", action="store_true", help="include tests/ and test_*.py routes")
             sp.add_argument("--stats", metavar="PATH", help="write coverage statistics JSON to PATH")
             sp.add_argument("--fail-on", choices=["violation", "possible"], default="violation",
                             help="exit 1 on definite violations, or on possible violations too")
             sp.add_argument("-v", "--verbose", action="store_true")
+    draft = sub.add_parser("summarize", help="draft source-backed guard summaries")
+    draft.add_argument("repo")
+    draft.add_argument("--backend", choices=("claude-cli", "codex", "fake"), default="claude-cli")
+    draft.add_argument("--only")
+    draft.add_argument("--limit", type=int)
+    draft.add_argument("--refresh", action="store_true")
+    draft.add_argument("--dry-run", action="store_true")
+    draft.add_argument("--policy", help="policy whose relation vocabulary the drafts should use")
+    draft.add_argument("--match", help="only draft helpers whose qualified name matches this regex")
+    draft.add_argument("--depth", type=int, default=3, help="levels of called helpers shown to the LLM")
+    policy_draft = sub.add_parser("draft-policy", help="draft a policy from independent evidence")
+    policy_draft.add_argument("repo")
+    policy_draft.add_argument("--backend", choices=("claude-cli", "codex", "fake"), default="claude-cli")
+    policy_draft.add_argument("--out")
+    policy_draft.add_argument("--with-tests", action="store_true")
+    policy_draft.add_argument("--dry-run", action="store_true")
+    refine = sub.add_parser("refine-policy", help="review resource rules against independent intent")
+    refine.add_argument("repo")
+    refine.add_argument("--policy", required=True)
+    refine.add_argument("--rounds", type=int, choices=(1, 2, 3), default=3)
+    refine.add_argument("--backend", choices=("claude-cli", "codex", "fake"), default="claude-cli")
+    refine.add_argument("--out", required=True)
     validate = sub.add_parser("validate-policy", help="validate an externally generated policy")
     validate.add_argument("policy")
     for name, helptext in (("worklist", "rank unmodeled targets by the endpoints they free"),
@@ -279,6 +313,39 @@ def main(argv=None) -> int:
         if name == "migrate-assumptions":
             sp.add_argument("--out")
     args = p.parse_args(argv)
+    if args.cmd in {"draft-policy", "refine-policy", "summarize"}:
+        import os
+        from .backends import CommandBackend, FakeBackend
+        if getattr(args, "limit", None) is not None and args.limit < 0:
+            p.error("--limit must be non-negative")
+        if args.backend == "fake":
+            backend = FakeBackend(json.loads(os.environ.get("KEYHOLE_FAKE_RESPONSES", "{}")))
+        else:
+            backend = CommandBackend(args.backend)
+        if args.cmd == "refine-policy":
+            import subprocess
+            from .policy_refine import refine
+            try:
+                return refine(args.repo, args.policy, args.rounds, backend, args.out)
+            except (OSError, ValueError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+                print(f"refine-policy failed: {exc}", file=sys.stderr)
+                return 2
+        if args.cmd == "draft-policy":
+            import subprocess
+            from .policy_draft import draft as draft_policy
+            try:
+                return draft_policy(args.repo, args.backend, backend, with_tests=args.with_tests,
+                                    dry_run=args.dry_run, out=args.out)
+            except (OSError, ValueError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+                print(f"draft-policy failed: {exc}", file=sys.stderr)
+                return 2
+        from .oracle import summarize
+        return summarize(args.repo, args.backend, backend, only=args.only, limit=args.limit,
+                         refresh=args.refresh, dry_run=args.dry_run,
+                         policy_path=args.policy, match=args.match, depth=args.depth)
+    if args.cmd == "snapshot":
+        from .snapshot import capture
+        return capture(args)
     if args.cmd == "scan":
         return cmd_scan(args)
     if args.cmd == "explain":

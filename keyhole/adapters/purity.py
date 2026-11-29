@@ -43,6 +43,9 @@ from __future__ import annotations
 
 import ast
 import builtins as _builtins
+from importlib.resources import files
+
+import yaml
 from types import SimpleNamespace
 
 # --------------------------------------------------------------------------- tables
@@ -52,17 +55,11 @@ BUILTIN_VALUE_TYPES = {
     "bytearray", "complex",
 }
 
-# Builtins that never call their arguments (other than through the dunder protocol, A2).
-# Deliberately absent: map, filter, sorted/min/max with key= (kw-guarded below), iter
-# with a sentinel, exec, eval, compile, __import__, open, input, setattr/delattr (handled
-# as mutations), getattr on unknown objects is allowed (returns a value, calls nothing).
-FIRST_ORDER_BUILTINS = BUILTIN_VALUE_TYPES | {
-    "len", "repr", "isinstance", "issubclass", "hasattr", "getattr", "type", "id", "hash",
-    "abs", "round", "divmod", "pow", "ord", "chr", "bin", "hex", "oct", "format", "ascii",
-    "range", "enumerate", "zip", "reversed", "sum", "any", "all", "slice", "print", "vars",
-    "dir", "callable", "iter", "next", "min", "max", "sorted", "super", "object",
-    "memoryview", "anext", "aiter",
-}
+# Manual identity tables are package data. Matching still goes through the
+# callback, receiver override, constructor and live-query checks below.
+with files(__package__).joinpath("neutral.yaml").open(encoding="utf-8") as stream:
+    NEUTRAL = {kind: frozenset(row["calls"]) for kind, row in yaml.safe_load(stream).items()}
+FIRST_ORDER_BUILTINS = NEUTRAL["builtin"]
 
 # Keyword arguments through which a first-order-looking callable accepts a callback.
 HIGHER_ORDER_KW = {
@@ -73,14 +70,7 @@ HIGHER_ORDER_KW = {
 }
 
 # External value classes: constructing one and calling its methods cannot touch the DB.
-EXT_VALUE_CLASSES = {
-    "pathlib.Path", "pathlib.PurePath", "pathlib.PosixPath", "pathlib.PurePosixPath",
-    "uuid.UUID", "datetime.datetime", "datetime.date", "datetime.time", "datetime.timedelta",
-    "datetime.timezone", "decimal.Decimal", "io.BytesIO", "io.StringIO",
-    "collections.OrderedDict", "collections.Counter", "collections.deque",
-    "asyncio.Queue", "asyncio.Event", "asyncio.Lock", "asyncio.Semaphore",
-    "zipfile.ZipFile", "fractions.Fraction", "contextvars.ContextVar", "logging.LogRecord",
-}
+EXT_VALUE_CLASSES = NEUTRAL["value_class"]
 # Methods of value types that take a callback positionally.
 VAL_HIGHER_ORDER_METHODS = {
     ("re.Pattern", "sub"), ("re.Pattern", "subn"),
@@ -88,66 +78,15 @@ VAL_HIGHER_ORDER_METHODS = {
 }
 
 # Whole external modules whose public callables are first-order (given the kw guard).
-EXT_FREE_MODULES = (
-    "uuid.", "json.", "math.", "time.", "datetime.", "hashlib.", "hmac.", "base64.",
-    "binascii.", "secrets.", "string.", "os.path.", "posixpath.", "urllib.parse.", "html.",
-    "textwrap.", "mimetypes.", "shlex.", "struct.", "zlib.", "unicodedata.", "decimal.",
-    "fractions.", "random.", "statistics.", "copy.", "pathlib.", "io.", "zipfile.",
-    "logging.", "warnings.", "traceback.", "http.", "ipaddress.", "enum.",
-    "fastapi.responses.", "starlette.responses.", "fastapi.exceptions.",
-    "starlette.exceptions.", "fastapi.status.", "starlette.status.",
-    # Host/OS/network modules: first-order (no public callable invokes a passed
-    # callback outside the kw-guard) and holding no database handle, so a module-level
-    # call into them cannot reach a modeled table (A3).  Only `module.attr(...)` calls
-    # match this prefix; methods on a returned instance stay opaque unless typed.
-    "platform.", "socket.", "fcntl.", "select.", "resource.", "getpass.",
-    "sysconfig.", "psutil.",
-)
-EXT_FREE_EXACT = {
-    "re.compile", "re.match", "re.search", "re.fullmatch", "re.findall", "re.finditer",
-    "re.split", "re.escape",
-    "os.getenv", "os.environ.get", "os.fspath", "os.listdir", "os.makedirs", "os.remove",
-    "os.unlink", "os.stat", "os.getcwd", "os.getpid",
-    "typing.cast", "dataclasses.asdict", "dataclasses.replace", "dataclasses.field",
-    "dataclasses.fields", "dataclasses.is_dataclass",
-    "collections.OrderedDict", "collections.Counter", "collections.deque",
-    "collections.namedtuple", "collections.ChainMap",
-    "itertools.chain", "itertools.chain.from_iterable", "itertools.islice",
-    "itertools.product", "itertools.zip_longest", "itertools.count", "itertools.repeat",
-    "itertools.cycle", "itertools.combinations", "itertools.permutations",
-    "itertools.pairwise", "itertools.batched",
-    # asyncio entries below take awaitables/values, never bare callables.
-    "asyncio.sleep", "asyncio.gather", "asyncio.create_task", "asyncio.ensure_future",
-    "asyncio.wait_for", "asyncio.shield", "asyncio.wait", "asyncio.as_completed",
-    "asyncio.Queue", "asyncio.Event", "asyncio.Lock", "asyncio.Semaphore",
-    "asyncio.get_running_loop", "asyncio.get_event_loop", "asyncio.current_task",
-    "asyncio.timeout", "asyncio.iscoroutine", "asyncio.iscoroutinefunction",
-    "asyncio.CancelledError", "asyncio.TimeoutError", "asyncio.QueueEmpty",
-    "contextlib.suppress", "contextlib.nullcontext",
-    "fastapi.HTTPException", "fastapi.Response", "fastapi.Query", "fastapi.Path",
-    "fastapi.Body", "fastapi.Header", "fastapi.Cookie", "fastapi.File", "fastapi.Form",
-    "fastapi.encoders.jsonable_encoder", "starlette.requests.Request",
-    "pydantic.Field", "pydantic.ConfigDict", "pydantic.SecretStr", "pydantic.ValidationError",
-    "pydantic.PrivateAttr", "sqlmodel.Field",
-    "structlog.get_logger", "structlog.stdlib.get_logger", "logging.getLogger",
-    "contextvars.ContextVar",
-}
+EXT_FREE_MODULES = tuple(sorted(NEUTRAL["module_prefix"]))
+EXT_FREE_EXACT = NEUTRAL["qualified"]
 EXT_NOT_FREE = {"re.sub", "re.subn", "copy.replace", "logging.config.dictConfig",
                 "io.open", "pathlib.Path.walk"}
 
 # SQL *expression* constructors: they build a predicate/column expression and execute
 # nothing.  select/insert/update/delete/text/exists are deliberately absent.
-SQL_EXPR_FREE = {
-    "sqlmodel.col", "sqlmodel.and_", "sqlmodel.or_", "sqlmodel.not_", "sqlmodel.desc",
-    "sqlmodel.asc", "sqlmodel.func", "sqlmodel.cast", "sqlmodel.literal", "sqlmodel.case",
-    "sqlmodel.null", "sqlmodel.true", "sqlmodel.false", "sqlmodel.distinct",
-    "sqlmodel.nulls_last", "sqlmodel.nulls_first", "sqlmodel.extract", "sqlmodel.between",
-    "sqlmodel.tuple_",
-}
-SQL_EXPR_FREE |= {name.replace("sqlmodel.", "sqlalchemy.") for name in SQL_EXPR_FREE}
-SQL_EXPR_FREE |= {name.replace("sqlmodel.", "sqlalchemy.sql.") for name in SQL_EXPR_FREE
-                  if name.startswith("sqlmodel.")}
-
+SQL_EXPR_FREE = NEUTRAL["sql_expression"]
+SQL_PREFIXES = tuple(sorted(NEUTRAL["sql_prefix"]))
 LOGGER_FACTORIES = {"structlog.get_logger", "structlog.stdlib.get_logger", "logging.getLogger"}
 LOGGER_OBJECTS = {"loguru.logger"}
 LOGGER_TYPES = {"structlog.BoundLogger", "structlog.stdlib.BoundLogger", "logging.Logger",
@@ -258,7 +197,26 @@ def dotted(node) -> str | None:
 
 def _is_exception_builtin(name: str) -> bool:
     obj = getattr(_builtins, name, None)
-    return isinstance(obj, type) and issubclass(obj, BaseException)
+    return isinstance(obj, type) and any(
+        f"builtins.{base.__name__}" in NEUTRAL["builtin_exception"] for base in obj.__mro__)
+
+
+JSON_METHODS = {"get", "items", "values", "keys", "update", "strip", "split", "lower",
+                "upper", "append", "extend", "copy", "pop", "startswith", "endswith"}
+SCHEDULER_TYPES = {"asyncio.AbstractEventLoop": "loop", "asyncio.BaseEventLoop": "loop",
+                   "concurrent.futures.ThreadPoolExecutor": "executor",
+                   "concurrent.futures.ProcessPoolExecutor": "executor",
+                   "concurrent.futures.Executor": "executor"}
+SCHEDULERS = {**SCHEDULER_TYPES, "asyncio.get_running_loop": "loop", "asyncio.get_event_loop": "loop"}
+
+_ABSTRACT_DECORATORS_OK = {("ext", "abc.abstractmethod"), ("builtin", "staticmethod"),
+                          ("builtin", "classmethod"), ("ext", "typing.override"),
+                          ("ext", "typing_extensions.override")}
+# Calls that load code by a computed name (plugins); see Purity._open_hierarchy.
+_PLUGIN_LOADERS = {"importlib.import_module", "builtins.__import__", "__import__",
+                   "importlib.util.spec_from_file_location", "importlib.util.module_from_spec",
+                   "importlib.metadata.entry_points", "pkg_resources.iter_entry_points",
+                   "pkgutil.iter_modules", "pkgutil.walk_packages"}
 
 
 class _Ctx:
@@ -365,9 +323,11 @@ class _Ctx:
 
 class Purity:
     def __init__(self, index, models: set[str], policy=None, assumptions=None):
+        self.receiver_types = None
         self.index = index
         self.models = models
         # keyhole.assumptions.yaml: bound by resolved identity, see `assumption_for`.
+        self.orm_only = getattr(policy, "orm_session_only", False)
         self.assumptions = assumptions
         # Calls the user explicitly declared data-irrelevant in the policy file.  They are
         # bound and screened by `declaration_for`, never matched here by bare name.
@@ -883,6 +843,8 @@ class Purity:
         if kind == "class":
             return ("inst", name)
         if kind == "ext":
+            if name in SCHEDULER_TYPES and not self.subclasses.get(name):
+                return ("scheduler", SCHEDULER_TYPES[name])
             if name in ("sqlmodel.ext.asyncio.session.AsyncSession", "sqlmodel.Session",
                         "sqlmodel.orm.session.Session") and not self.subclasses.get(name):
                 # Receiver identity only. No session method is effect-free by virtue
@@ -1179,14 +1141,17 @@ class Purity:
             if kind == "class":
                 return ("inst", name)
             if kind == "ext":
+                if name == "json.loads" and len(call.args) == 1 and not call.keywords:
+                    return ("json_value",)
+                if name in SCHEDULERS and not self.subclasses.get(name):
+                    return ("scheduler", SCHEDULERS[name])
                 if name in LOGGER_FACTORIES:
                     return ("logger",)
                 if name in EXT_VALUE_CLASSES:
                     return ("val", name)
                 if name in EXT_RETURNS:
                     return ("val", EXT_RETURNS[name])
-                if name in SQL_EXPR_FREE or name.startswith(("sqlmodel.func.", "sqlalchemy.func.",
-                                                              "sqlalchemy.sql.func.")):
+                if name in SQL_EXPR_FREE or name.startswith(SQL_PREFIXES):
                     return ("sqlexpr",)
                 if name in ROUTER_TYPES:
                     return ("extinst", name)
@@ -1199,7 +1164,7 @@ class Purity:
             attr = call.func.attr
             base_ident = self.identity(ctx, call.func.value)
             if base_ident and base_ident[0] == "class":
-                defs = self._method_defs(base_ident[1], attr)
+                defs = self._method_defs(base_ident[1], attr, instance=False)
                 if defs is None:
                     return None
                 if not defs:
@@ -1256,10 +1221,255 @@ class Purity:
         result = self.ann_type(mctx, node.returns)
         return None if result == ("none",) else result
 
-    def _method_defs(self, q: str, name: str):
-        """All definitions `name` may dispatch to on an instance typed q: [(module, node,
-        class name)].  None when the hierarchy is untrusted or dispatch is dynamic."""
-        classes = self._hierarchy(q)
+    def _method_defs(self, q: str, name: str, *, exact=False, instance=True):
+        """The definitions `name` may dispatch to on a receiver typed q: [(module, node,
+        class name)].  None when the hierarchy is untrusted, dispatch is dynamic, the
+        only candidates are abstract declarations, or the dispatch set is open.
+
+        Dispatch is resolved per class: each class the receiver may be (q itself, or,
+        unless `exact`, any repository subclass) runs the FIRST definition on its C3
+        method resolution order.  An abstract declaration (see `_abstract_decl`) is
+        dropped when it can never run normally: its body only raises
+        NotImplementedError, or (instance receivers) the class it resolves for cannot
+        be instantiated (a Protocol, or an ABC with an unresolved @abstractmethod).
+        When a class's MRO cannot be linearized, this falls back to the union of every
+        definition in the hierarchy (`_method_defs_all`)."""
+        classes = self._ancestors(q) if exact else self._hierarchy(q)
+        if classes is None or self._class_dynamic(classes):
+            return None
+        for cls in classes:
+            for item in self.class_defs[cls][1].body:
+                targets = (item.targets if isinstance(item, ast.Assign)
+                           else [item.target] if isinstance(item, ast.AnnAssign) else [])
+                if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+                    return None
+        if not exact and instance and self._is_protocol(q):
+            # Structural typing: any object with matching members satisfies q, not just
+            # its nominal repository subclasses.  The dispatch set is open.
+            return None
+        candidates = [q] if exact else [q, *sorted(self._descendants(q))]
+        out, declared, dropped = [], False, set()
+        for cls in candidates:
+            mro = self._mro(cls)
+            if mro is None:
+                return self._method_defs_all(q, name, exact=exact)
+            owner = next((c for c in mro if self._methods(c, name)), None)
+            if owner is None:
+                continue          # inherited from a trusted external base, if at all
+            declared = True
+            module, node = self.class_defs[owner]
+            defs = [(module, item, node.name) for item in self._methods(owner, name)]
+            if not exact and len(defs) == 1 and (
+                    self._raises_not_implemented(module, defs[0][1])
+                    or (instance and self._abstract_decl(module, defs[0][1])
+                        and not self._instantiable(cls))):
+                dropped.add(cls)
+                continue
+            out.extend(d for d in defs if not any(d[1] is o[1] for o in out))
+        if declared and not out:
+            return None           # only abstract declarations: nothing concrete to run
+        if q in dropped and self._open_hierarchy(q):
+            # The receiver is known only as an abstract base and its concrete
+            # implementations may come from outside the repository's class statements.
+            return None
+        return None if exact and len(out) > 1 else out
+
+    # ---------------------------------------------------------------- abstract dispatch
+    def _mro(self, q: str):
+        """C3 linearization over repository classes (external bases are trusted leaves,
+        as in `_ancestors`).  None when it does not exist."""
+        cache = self.__dict__.setdefault("_mro_cache", {})
+        if q in cache:
+            return cache[q]
+        cache[q] = None   # cycle guard
+        parents = [b[1] for b in self.bases.get(q, []) if b and b[0] == "class"]
+        seqs = []
+        for p in parents:
+            m = self._mro(p)
+            if m is None:
+                return None
+            seqs.append(list(m))
+        seqs.append(list(parents))
+        out = [q]
+        while any(seqs):
+            seqs = [s for s in seqs if s]
+            head = next((s[0] for s in seqs if not any(s[0] in t[1:] for t in seqs)), None)
+            if head is None:
+                return None
+            out.append(head)
+            seqs = [s[1:] if s[0] == head else s for s in seqs]
+        cache[q] = out
+        return out
+
+    @staticmethod
+    def _stub_statements(fn):
+        body = list(fn.body)
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                and isinstance(body[0].value.value, str):
+            body = body[1:]
+        return body
+
+    def _raises_not_implemented(self, module: str, fn) -> bool:
+        """The body never returns normally and has no effects: `raise NotImplementedError`
+        (optionally with constant arguments), after an optional docstring."""
+        body = self._stub_statements(fn)
+        if len(body) != 1 or not isinstance(body[0], ast.Raise) or body[0].cause is not None:
+            return False
+        exc = body[0].exc
+        if isinstance(exc, ast.Call):
+            if exc.keywords or not all(isinstance(a, ast.Constant) for a in exc.args):
+                return False
+            exc = exc.func
+        if fn.decorator_list and not all(
+                self.identity(self.module_ctx(module), d) in _ABSTRACT_DECORATORS_OK
+                for d in fn.decorator_list):
+            return False
+        return self.identity(self.module_ctx(module), exc) == ("builtin", "NotImplementedError")
+
+    def _abstract_decl(self, module: str, fn) -> bool:
+        """`@abstractmethod`, or a body of only `...` / `pass` / a docstring."""
+        mctx = self.module_ctx(module)
+        decorators = [self.identity(mctx, d) for d in fn.decorator_list]
+        if any(d not in _ABSTRACT_DECORATORS_OK for d in decorators):
+            return False      # a decorator may replace what the stub declares
+        if ("ext", "abc.abstractmethod") in decorators:
+            return True
+        body = self._stub_statements(fn)
+        return all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+                                                and s.value.value is Ellipsis) for s in body)
+
+    def _is_protocol(self, q: str) -> bool:
+        return any(b in (("ext", "typing.Protocol"), ("ext", "typing_extensions.Protocol"))
+                   for b in self.bases.get(q, []))
+
+    def _instantiable(self, q: str) -> bool:
+        """False only when Python itself refuses `q()`: q lists Protocol among its bases,
+        or q's metaclass is ABCMeta and some name on its MRO resolves to an
+        @abstractmethod.  (Bypasses such as object.__new__ or clearing
+        __abstractmethods__ are not modeled.)"""
+        if self._is_protocol(q):
+            return False
+        mro = self._mro(q)
+        if mro is None:
+            return True
+        abcmeta = False
+        for cls in mro:
+            module, node = self.class_defs[cls]
+            mctx = self.module_ctx(module)
+            if any(b == ("ext", "abc.ABC") for b in self.bases.get(cls, [])) or any(
+                    kw.arg == "metaclass" and self.identity(mctx, kw.value) == ("ext", "abc.ABCMeta")
+                    for kw in node.keywords):
+                abcmeta = True
+        if not abcmeta:
+            return True
+        seen = set()
+        for cls in mro:
+            module, node = self.class_defs[cls]
+            mctx = self.module_ctx(module)
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    names = [item.name]
+                elif isinstance(item, ast.Assign):
+                    names = [t.id for t in item.targets if isinstance(t, ast.Name)]
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.value:
+                    names = [item.target.id]
+                else:
+                    continue
+                for n in names:
+                    if n in seen:
+                        continue
+                    seen.add(n)
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                            self.identity(mctx, d) == ("ext", "abc.abstractmethod")
+                            for d in item.decorator_list):
+                        return False
+        return True
+
+    def _open_hierarchy(self, q: str) -> bool:
+        """Whether instances of q may belong to classes the repository's class
+        statements do not show: a dynamic subclass (`type(name, bases, ns)`,
+        `types.new_class`), an ABC virtual subclass (`K.register(X)`), a class statement
+        whose base is computed or unresolved but spelled like a family member, or a
+        plugin load (a computed import or entry-point load in a function that also
+        names a class of q's family).  Classes defined outside the repository are
+        otherwise assumed not to subclass repository classes (A4)."""
+        family = {q, *self._descendants(q)}
+        for c in list(family):
+            family.update(self._ancestors(c) or ())
+        leaves = {self.class_defs[c][1].name for c in family}
+        dyn = self._dynamic_class_index()
+        if dyn["any_dynamic_type"] or dyn["unresolved_calls"]:
+            return True
+        if leaves & dyn["unresolved_leaves"]:
+            return True
+        if family & dyn["registered"] or family & dyn["type_bases"]:
+            return True
+        return any(family & named for named in dyn["plugin_functions"])
+
+    def _dynamic_class_index(self):
+        cached = self.__dict__.get("_dyn_index")
+        if cached is not None:
+            return cached
+        out = dict(any_dynamic_type=False, unresolved_calls=False, unresolved_leaves=set(),
+                   registered=set(), type_bases=set(), plugin_functions=[])
+        for c, (module, node) in self.class_defs.items():
+            for b, ident in zip(node.bases, self.bases.get(c, [])):
+                if ident is not None:
+                    continue
+                expr = b.value if isinstance(b, ast.Subscript) else b
+                if isinstance(expr, ast.Call):
+                    out["unresolved_calls"] = True
+                for x in ast.walk(expr):
+                    if isinstance(x, ast.Name):
+                        out["unresolved_leaves"].add(x.id)
+                    elif isinstance(x, ast.Attribute):
+                        out["unresolved_leaves"].add(x.attr)
+        def classes_in(ctx, expr):
+            found = set()
+            for sub in ast.walk(expr):
+                if isinstance(sub, (ast.Name, ast.Attribute)):
+                    ident = self.identity(ctx, sub)
+                    if ident and ident[0] == "class":
+                        found.add(ident[1])
+            return found
+        scopes = [(self.module_ctx(m), tree) for m, (_p, tree) in self.index.modules.items()]
+        scopes += [(self.ctx_for(r.module, r.node, r.owner_class), r.node)
+                   for r in self.index.functions.values()]
+        for ctx, scope in scopes:
+            plugin = False
+            for call in ast.walk(scope):
+                if not isinstance(call, ast.Call):
+                    continue
+                ident = self.identity(ctx, call.func)
+                target = ident[1] if ident else (dotted(call.func) or "")
+                if ident == ("builtin", "type") and len(call.args) == 3:
+                    if isinstance(call.args[1], (ast.Tuple, ast.List)):
+                        bases = classes_in(ctx, call.args[1])
+                        if len(bases) < len(call.args[1].elts):
+                            out["any_dynamic_type"] = True
+                        out["type_bases"].update(bases)
+                    else:
+                        out["any_dynamic_type"] = True
+                elif target == "types.new_class":
+                    out["any_dynamic_type"] = True
+                elif isinstance(call.func, ast.Attribute) and call.func.attr == "register" and call.args:
+                    base = self.identity(ctx, call.func.value)
+                    if base and base[0] == "class":
+                        out["registered"].add(base[1])
+                if (target in _PLUGIN_LOADERS or target.split(".")[-1] in
+                        ("entry_points", "iter_entry_points", "load_entry_point")):
+                    if not (target == "importlib.import_module" and call.args
+                            and isinstance(call.args[0], ast.Constant)):
+                        plugin = True
+            if plugin and not isinstance(scope, ast.Module):
+                out["plugin_functions"].append(classes_in(ctx, scope))
+        self.__dict__["_dyn_index"] = out
+        return out
+
+    def _method_defs_all(self, q: str, name: str, *, exact=False):
+        """Every definition of `name` in q's hierarchy (no MRO resolution).  Used for
+        fingerprints and `super()` and as the fallback of `_method_defs`."""
+        classes = self._ancestors(q) if exact else self._hierarchy(q)
         if classes is None or self._class_dynamic(classes):
             return None
         out = []
@@ -1272,7 +1482,10 @@ class Purity:
                 if any(isinstance(t, ast.Name) and t.id == name for t in targets):
                     return None
             out.extend((module, item, node.name) for item in self._methods(cls, name))
-        return out
+            if exact and cls == q and out:
+                return out
+        # Multiple inherited definitions require a resolved method resolution order.
+        return None if exact and len(out) > 1 else out
 
     # ---------------------------------------------------------------- effect freedom
     def _decorators_ok(self, module: str, fn, owner_class) -> bool:
@@ -1486,7 +1699,7 @@ class Purity:
         if (isinstance(func.value, ast.Call) and not func.value.args and ctx.owner
                 and self.identity(ctx, func.value.func) == ("builtin", "super")):
             # super().m(...): dispatches within the owner's hierarchy (siblings included)
-            defs = self._method_defs(ctx.owner, attr)
+            defs = self._method_defs_all(ctx.owner, attr)
             if defs is None:
                 return False, False
             others = [d for d in defs if d[1] is not ctx.fn]
@@ -1501,11 +1714,35 @@ class Purity:
         if base_ident and base_ident[0] == "class":
             return self._class_method_free(base_ident[1], attr), False
         if base_ident and base_ident[0] == "builtin" and base_ident[1] in BUILTIN_VALUE_TYPES:
+            if self.receiver_types is not None:
+                from .receiver_types import MUTATORS, private_literal
+                if attr in MUTATORS and (not call.args or not private_literal(ctx, call.args[0])):
+                    return False, True
             # unbound method of a builtin type: dict.fromkeys, str.join, bytes.fromhex
             return self._kw_guard(ctx, call), True
         base = self.etype(ctx, func.value)
+        if self.receiver_types is not None:
+            from .receiver_types import PURE, MUTATORS, private_literal
+            receiver = func.value
+            inferred = self.receiver_types.get((ctx.module, getattr(receiver, "lineno", 0),
+                                                getattr(receiver, "col_offset", -1)))
+            if attr in MUTATORS and (inferred or (base and base[0] in {"val", "json_value"})):
+                if not private_literal(ctx, receiver):
+                    return False, True
+            if inferred and base is None and self._kw_guard(ctx, call):
+                modeled = attr in PURE[inferred] or (attr in MUTATORS and hasattr(getattr(_builtins, inferred), attr))
+                subclasses = self.subclasses.get(inferred, ())
+                overridden = any(self._methods(cls, attr) or self._class_dynamic([cls]) for sub in subclasses
+                                 for cls in {sub, *self._descendants(sub)})
+                if modeled and not overridden and inferred not in self.index.classes:
+                    self._note({"type:pyright"})
+                    return True, True
         if base is None:
             return False, False
+        if base == ("json_value",):
+            # The standard decoder yields exact builtin values. A missing
+            # method raises; no application override can run on this receiver.
+            return attr in JSON_METHODS and self._kw_guard(ctx, call), True
         if base == ("binary_file_reader",):
             return attr == "read" and not call.args and not call.keywords, True
         if base[0] == "val":
@@ -1584,6 +1821,29 @@ class Purity:
         return self._kw_guard(ctx, call, allow_splat=name == "dict")
 
     def _ext_free(self, ctx: _Ctx, name: str, call: ast.Call) -> bool:
+        if name in NEUTRAL["select_builder"]:
+            # Known entity and literal projections only. Execution and query
+            # escapes are checked separately by the adapter and totality sweep.
+            return not call.keywords and all(
+                isinstance(arg, ast.Constant) or
+                ((entity := self.identity(ctx, arg)) and entity[0] == "class" and self.is_model_class(entity[1]))
+                for arg in call.args)
+        if name in NEUTRAL["pydantic_base"]:
+            return self._kw_guard(ctx, call)
+        if name in NEUTRAL["orm_only"] or name.startswith(tuple(NEUTRAL["orm_only_prefix"])):
+            if not self.orm_only or not self._kw_guard(ctx, call):
+                return False
+            # HTTP clients accept custom auth flows, streaming content, and
+            # transports. Restrict this premise to plain requests.
+            if name.startswith("httpx.") and (len(call.args) > 2 or any(
+                    kw.arg not in {"url", "method", "timeout", "follow_redirects"} for kw in call.keywords)
+                    or any(self.etype(ctx, a) not in {("val", t) for t in ("str", "float", "int", "bool")}
+                           for a in [*call.args, *(kw.value for kw in call.keywords)])):
+                return False
+            if not self.irrelevance_refusal(ctx, call, name, self._extra_dangerous):
+                self._note({"adapter:orm_session_only"})
+                return True
+            return False
         if name in {"threading.Lock", "threading.RLock"}:
             return not call.args and not call.keywords
         if name == "anyio.Path":
@@ -1600,7 +1860,7 @@ class Purity:
                 and self.identity(ctx, call.args[0]) in {("builtin", t) for t in BUILTIN_VALUE_TYPES})
         if (name in EXT_FREE_EXACT or name in EXT_VALUE_CLASSES or name in SQL_EXPR_FREE
                 or name in LOGGER_FACTORIES
-                or name.startswith(("sqlmodel.func.", "sqlalchemy.func.", "sqlalchemy.sql.func."))
+                or name.startswith(SQL_PREFIXES)
                 or name.startswith(EXT_FREE_MODULES)
                 or any(name.startswith(obj + ".") for obj in LOGGER_OBJECTS)):
             return self._kw_guard(ctx, call)
@@ -1619,7 +1879,7 @@ class Purity:
         return all(self.class_ctor_free(cls) for cls in [q, *self._descendants(q)])
 
     def _class_method_free(self, q: str, attr: str) -> bool:
-        defs = self._method_defs(q, attr)
+        defs = self._method_defs(q, attr, instance=False)
         if defs is None:
             return False
         if defs:
@@ -1644,7 +1904,7 @@ class Purity:
             return None
         base_ident = self.identity(ctx, func.value)
         if base_ident and base_ident[0] == "class":
-            return self._method_defs(base_ident[1], func.attr) or None
+            return self._method_defs(base_ident[1], func.attr, instance=False) or None
         base = self.etype(ctx, func.value)
         if base is not None and base[0] == "inst":
             return self._method_defs(base[1], func.attr) or None

@@ -353,7 +353,7 @@ def target_definitions(purity, symbol: str):
         return [purity.class_defs[symbol][1]]
     owner, _, method = symbol.rpartition(".")
     if owner in purity.class_defs:
-        defs = purity._method_defs(owner, method)
+        defs = purity._method_defs_all(owner, method)
         if defs:
             return [node for _module, node, _cls in defs]
     return None

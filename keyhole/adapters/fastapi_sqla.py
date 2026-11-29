@@ -17,13 +17,17 @@ from __future__ import annotations
 
 import ast
 import copy
+import inspect
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import air
 from .purity import Purity
-from ..summaries import instantiate
+from .registry import Registry
+from . import provenance as prov
+from ..summaries import Summaries, instantiate
+from ..guard_summaries import source_for
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete"}
 QUERY_PASSTHROUGH = {"first", "one", "one_or_none", "scalar_one_or_none", "scalar_one",
@@ -42,6 +46,12 @@ MODEL_FACTORIES = {"model_validate", "model_validate_json", "from_orm", "parse_o
 # How many helper calls deep a single endpoint is followed.  Recursion is cut by the call
 # stack; repeated helpers are answered from `summary_cache`, so depth costs little.
 MAX_HELPER_DEPTH = 6
+# Extra helper depth allowed only below a principal dependency (the authentication chain
+# endpoint -> Depends(get_current_user) -> service -> credential lookup is deep by
+# design).  Recorded on the endpoint (`depth:principal-chain`) whenever it is used.
+# Off by default: on langflow (step 1e) +2 multiplied effects 4x and +4 11x without
+# establishing any identity (the chain fails on other grounds, see unknowns-step1e.md).
+PRINCIPAL_CHAIN_EXTRA_DEPTH = 0
 RESULT_METHODS = {"first", "one", "one_or_none", "scalar_one_or_none", "scalar_one", "all",
                   "scalars", "scalar", "fetchall", "fetchone", "mappings"}
 # site-packages/dist-packages: an environment checked out inside the repository is
@@ -50,6 +60,7 @@ RESULT_METHODS = {"first", "one", "one_or_none", "scalar_one_or_none", "scalar_o
 SKIP_DIRS = {".keyhole", ".git", ".venv", "venv", "node_modules", "__pycache__", ".lake",
              "site-packages", "dist-packages"}
 TEST_FILES = {"conftest.py"}
+CREDENTIAL_FIELDS = {"api_key", "token", "access_token"}
 TYPE_MAP = {"int": "int", "str": "str", "bool": "bool", "UUID": "uuid", "uuid": "uuid"}
 IGNORED_CALLS = {
     "str", "int", "bool", "len", "max", "min", "getattr", "setattr", "hasattr",
@@ -156,6 +167,7 @@ class _RepoIndex:
         self.functions: dict[str, _FunctionRef] = {}
         self.methods_by_name: dict[str, list[_FunctionRef]] = {}
         self.classes: set[str] = set()
+        self.guard_sources = {}
         self.summary_cache: dict[tuple, object] = {}
         self.relevance_cache: dict[str, bool] = {}
         self.global_types: dict[tuple[str, str], str] = {}
@@ -192,6 +204,7 @@ class _RepoIndex:
         # call cannot touch the database.
         self.assumptions = assumptions
         self.purity = Purity(self, models, policy, assumptions)
+        self.registry = Registry(self)
 
     @staticmethod
     def dependency_names(node) -> set[str]:
@@ -508,6 +521,8 @@ class _QueryState:
     executed: bool = False
     effect_emitted: bool = False
     sqlmodel_entity_select: bool = False
+    # Key origin (provenance.key_of) of each top-level equality conjunct of the filter.
+    key_origins: list = field(default_factory=list)
 
 
 @dataclass
@@ -522,12 +537,15 @@ class _HelperAnalysis:
     # return path returns one for the same model.
     returned_query: object = None
     returned_models: frozenset[str] = frozenset()
+    uses_assumed_guard: bool = False
+    # Origin (provenance module) of the value every non-None return path hands back.
+    returned_origin: object = None
 
 
 @dataclass
 class _AnalysisState:
     global_guards: list
-    void_global_guards: list
+    write_path_guards: list
     rows: dict
     creates: dict
     queries: dict
@@ -539,6 +557,7 @@ class _AnalysisState:
     run_models: dict[str, frozenset[str]]
     principal_rebound: bool
     global_assumed_from: str | None = None
+    origins: dict = field(default_factory=dict)
 
 
 def falls_only_by_return(fn) -> bool:
@@ -574,12 +593,27 @@ class FastAPISQLAlchemyAdapter:
         return 0.0
 
     def extract(self, repo: Path, summaries: dict, *, include_tests: bool = False, policy=None,
-                assumptions=None) -> list:
+                assumptions=None, bindings=None, pyright=None, pyright_python=None) -> list:
         parsed = []
         for p in _python_files(repo, include_tests=include_tests):
             parsed.append((p, ast.parse(p.read_bytes(), filename=str(p))))
         models = find_models(t for _, t in parsed)
         index = _RepoIndex(repo, parsed, models, policy, assumptions)
+        if bindings:
+            from .registry import load_bindings
+            index.registry.bindings = load_bindings(index, bindings)
+        if pyright:
+            from .receiver_types import probe
+            first = self._extract_routes(repo, parsed, models, summaries, policy, index)
+            types = probe(index, first, pyright, pyright_python)
+            # Rebuild inference caches before interpreting new type evidence.
+            index = _RepoIndex(repo, parsed, models, policy, assumptions)
+            index.purity.receiver_types = types
+            if bindings:
+                index.registry.bindings = load_bindings(index, bindings)
+        return self._extract_routes(repo, parsed, models, summaries, policy, index)
+
+    def _extract_routes(self, repo, parsed, models, summaries, policy, index):
         self.last_index = index   # for `keyhole review` / `keyhole worklist`
         endpoints = []
         for path, tree in parsed:
@@ -655,6 +689,9 @@ def _dnf_terms(pred, limit):
     return 1
 
 
+_RETURNED = "<returned>"   # transient binding of a `return helper(...)` result
+
+
 class _Unsupported(Exception):
     pass
 
@@ -689,11 +726,12 @@ class _FunctionAnalyzer:
         self.queries: dict[str, _QueryState] = {}
         self.query_results: dict[str, _QueryState] = {}
         self.global_guards = []
-        self.void_global_guards = []
+        self.write_path_guards = []
         self.global_assumed_from = None
         self.updated = set()
         self.unresolved_values: dict[str, tuple[str, int]] = {}
         self.conditional_depth = 0
+        self._decided_exits = set()   # ids of `if`s decided by a binding whose branch exits
         # May-provenance for execution, including detached DTOs and nullable rows.
         # This never makes a value an ORM row or constrains a physical read.
         self.run_models: dict[str, frozenset[str]] = {}
@@ -706,8 +744,24 @@ class _FunctionAnalyzer:
         self.access_calls = set()
         self.returned_row = None
         self.returned_rows: list[dict | None] = []
+        # Path-sensitive value origins (provenance module): name -> origin on the
+        # current path, and the origin of each `return`.
+        self.origins: dict = {}
+        self.return_origins: list = []
+        self.returned_origin = None
+        # Parameters FastAPI fills from a request-credential extractor (Security scheme).
+        self.secret_params: set[str] = set()
+        # Analyzed below a principal dependency: may use PRINCIPAL_CHAIN_EXTRA_DEPTH.
+        self.principal_chain = False
+        self.depth_extended = False
+        self._pending_origin = None
+        # Every effect copied in from a principal dependency (authentication work, not
+        # this function's own access on the caller's behalf).
+        self._principal_dep_effect_ids: set[int] = set()
+        self._none_returns = 0     # how many of returned_rows come from a literal `return None`
+        self.credential_params = set()
         self.dependency_params: list[tuple[str, str, str]] = []  # (param, dependency, module)
-        self.unverified_principals: list[tuple[str, str, str]] = []  # name-matched principals
+        self.principal_dependencies: list[tuple[str, str, str]] = []  # declared or name-matched principals
         # Helper parameters bound, at the call site being inlined, to a model class
         # (`model=Flow`) or to one of its columns (`owner_column=Flow.user_id`).
         self.model_aliases: dict[str, str] = {}
@@ -723,6 +777,8 @@ class _FunctionAnalyzer:
         self._principal_effect_ids: set[int] = set()
         self.return_states: list[_AnalysisState] = []
         self.inside_with = False
+        self._inlined_guard_calls = set()
+        self._awaited_calls = {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Await)}
         self._try_throw_collectors: list[list[_AnalysisState]] = []
         self._next_effect_id = 0
         # Totality ledger: ids of ast.Call / store-target nodes that were positively
@@ -762,7 +818,7 @@ class _FunctionAnalyzer:
 
     def _analyze_body(self):
         if self.analyze_dependencies:
-            for var, dep_name, dep_module in self.unverified_principals:
+            for var, dep_name, dep_module in self.principal_dependencies:
                 self._analyze_dependency(var, dep_name, dep_module, as_principal=True)
             for var, dep_name, dep_module in self.dependency_params:
                 self._analyze_dependency(var, dep_name, dep_module)
@@ -771,8 +827,7 @@ class _FunctionAnalyzer:
                 # `@router.get(..., dependencies=[Depends(f)])` runs f before the body.
                 for i, dep_name in enumerate(self._route_dependencies()):
                     short = dep_name.split(".")[-1]
-                    if self.policy and (short in self.policy.principal_dependencies
-                                        or short in self.policy.superuser_dependencies):
+                    if self.policy and short in self.policy.superuser_dependencies:
                         continue  # declared in the policy: trusted authentication
                     # A name that merely looks like authentication is verified like a
                     # name-matched principal parameter; anything else is a dependency.
@@ -794,6 +849,7 @@ class _FunctionAnalyzer:
             for key in sorted(self._pctx().type_deps):
                 self._assume_entry_key(key)
         self._finalize_returned_row()
+        self._finalize_returned_origin()
         for var, r in self.rows.items():
             if not r.get("read_emitted"):
                 effect = self._emit(
@@ -917,6 +973,64 @@ class _FunctionAnalyzer:
         grows: nothing downstream may clear or overwrite an entry."""
         self.ep.assumptions.setdefault(key, reason)
 
+    def _assume_note(self, key: str, note: str):
+        """Append a consequence drawn from an already recorded premise to its reason
+        (the entry only grows)."""
+        reason = self.ep.assumptions.get(key, key)
+        if note not in reason:
+            self.ep.assumptions[key] = f"{reason}; {note}"
+
+    def _mark_pruned(self, nodes):
+        """Account for code a decided binding guard makes unreachable (or, for the
+        test itself, proves effect-free) so the totality sweep does not flag it."""
+        for top in nodes:
+            for node in ast.walk(top):
+                self._visited.add(id(node))
+
+    def _binding_branch(self, s):
+        """(value, notes) when the initialized binding of a local decides `if` test
+        s.test (Registry.decide), else None.  The local must be assigned exactly once
+        in this function, from a locator call whose binding-init premise holds."""
+        if self.index is None or not self.index.registry.bindings:
+            return None
+        registry, ctx = self.index.registry, self._pctx()
+        env, keys = {}, {}
+        # Bindings are collected over nested scopes too; only an assignment in this
+        # function's own scope binds the name the test reads.
+        nested = {id(n) for d in ast.walk(self.fn) if d is not self.fn and isinstance(
+                  d, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)) for n in ast.walk(d)}
+        for name in sorted({n.id for n in ast.walk(s.test) if isinstance(n, ast.Name)}):
+            items = ctx.bindings.get(name, [])
+            if len(items) != 1 or items[0][0] != "assign":
+                continue
+            value = items[0][1][0]
+            if not isinstance(value, ast.Call) or id(value) in nested or id(s) in nested:
+                continue
+            result = registry.lookup(ctx, value)
+            if result and result[2] and result[4] is not None and len(result[1]) == 1:
+                env[name] = ("inst", result[1][0])
+                keys[name] = (result[0], result[1][0], result[2], result[4])
+        if not env:
+            return None
+        decided = registry.decide(ctx, s.test, env)
+        if decided is None:
+            return None
+        from .registry import prune_note
+        ref = _FunctionRef(self.module, self.fn, self.ep.file, self.owner_class)
+        notes = []
+        for name, (key, cls, binding, init) in keys.items():
+            self._assume(*binding)
+            chain = " -> ".join((*init.chain, init.locator))
+            self._assume(f"binding-init:{key}",
+                         f"startup snapshot observed {cls} already initialized under {key!r} "
+                         f"in the map {init.locator} returns from; {chain} is modeled as "
+                         f"returning that instance, with registration and creation treated "
+                         f"as startup effects")
+            note = prune_note(ref, s, name, cls, decided)
+            self._assume_note(f"binding-init:{key}", note)
+            notes.append(note)
+        return decided, notes
+
     def _assume_entry(self, entry):
         self._assume(entry.key, entry.describe())
 
@@ -926,6 +1040,12 @@ class _FunctionAnalyzer:
 
     def _assume_declared(self, deps):
         for key in deps:
+            if key == "type:pyright":
+                self._assume(key, "Builtin receiver type inferred by Pyright")
+                continue
+            if key == "adapter:orm_session_only":
+                self._assume(key, "DB is reached only via the ORM session")
+                continue
             if key.startswith(("assume:", "reviewed:")):
                 self._assume_entry_key(key)     # an entry of the assumptions file
                 continue
@@ -949,7 +1069,7 @@ class _FunctionAnalyzer:
         if name == self.principal:
             self.principal_rebound = True
         for table in (self.rows, self.creates, self.queries, self.query_results, self.values,
-                      self.var_types, self.run_models):
+                      self.var_types, self.run_models, self.origins):
             table.pop(name, None)
         self.updated.discard(name)
         self.model_aliases.pop(name, None)
@@ -1171,17 +1291,18 @@ class _FunctionAnalyzer:
 
     def _snapshot(self) -> _AnalysisState:
         return _AnalysisState(
-            list(self.global_guards), list(self.void_global_guards),
+            list(self.global_guards), list(self.write_path_guards),
             copy.deepcopy(self.rows), copy.deepcopy(self.creates),
             copy.deepcopy(self.queries), copy.deepcopy(self.query_results), copy.deepcopy(self.values),
             dict(self.var_types), set(self.updated), dict(self.unresolved_values),
             dict(self.run_models), self.principal_rebound, self.global_assumed_from,
+            dict(self.origins),
         )
 
     def _restore(self, state: _AnalysisState):
         self.run_models = dict(state.run_models)
         self.global_guards = list(state.global_guards)
-        self.void_global_guards = list(state.void_global_guards)
+        self.write_path_guards = list(state.write_path_guards)
         self.rows = copy.deepcopy(state.rows)
         self.creates = copy.deepcopy(state.creates)
         self.queries = copy.deepcopy(state.queries)
@@ -1192,6 +1313,7 @@ class _FunctionAnalyzer:
         self.unresolved_values = dict(state.unresolved_values)
         self.principal_rebound = state.principal_rebound
         self.global_assumed_from = state.global_assumed_from
+        self.origins = dict(state.origins)
 
     @staticmethod
     def _common_lists(lists: list[list]) -> list:
@@ -1258,7 +1380,7 @@ class _FunctionAnalyzer:
         merged = copy.deepcopy(states[0])
         merged.principal_rebound = any(state.principal_rebound for state in states)
         merged.global_guards = self._common_lists([state.global_guards for state in states])
-        merged.void_global_guards = self._common_lists([state.void_global_guards for state in states])
+        merged.write_path_guards = self._common_lists([state.write_path_guards for state in states])
         merged.global_assumed_from = next(
             (state.global_assumed_from for state in states if state.global_assumed_from), None
         )
@@ -1297,6 +1419,7 @@ class _FunctionAnalyzer:
                    for variant in variants):
                 item.sqlmodel_entity_select = all(q.sqlmodel_entity_select for q in variants)
                 item.conds = self._merge_query_filters(variants)
+                item.key_origins = self._common_lists([v.key_origins for v in variants])
                 item.executed = all(variant.executed for variant in variants)
                 item.effect_emitted = all(variant.effect_emitted for variant in variants)
                 merged.queries[name] = item
@@ -1309,6 +1432,7 @@ class _FunctionAnalyzer:
             if all(variant.model == item.model for variant in variants):
                 item.sqlmodel_entity_select = all(q.sqlmodel_entity_select for q in variants)
                 item.conds = self._merge_query_filters(variants)
+                item.key_origins = self._common_lists([v.key_origins for v in variants])
                 merged.query_results[name] = item
 
         value_names = set.intersection(*(set(state.values) for state in states)) if states else set()
@@ -1323,6 +1447,11 @@ class _FunctionAnalyzer:
             for name in type_names
             if all(state.var_types[name] == states[0].var_types[name] for state in states)
         }
+        merged.origins = {}
+        for name in set.intersection(*(set(state.origins) for state in states)):
+            joined = prov.join_all(state.origins[name] for state in states)
+            if joined is not None:
+                merged.origins[name] = joined
         merged.updated = set.intersection(*(state.updated for state in states)) if states else set()
         unresolved_names = set().union(*(state.unresolved_values for state in states))
         merged.unresolved_values = {}
@@ -1362,17 +1491,413 @@ class _FunctionAnalyzer:
             return
         self.returned_query = _QueryState(
             first.model, self._merge_query_filters(queries), first.terminal,
-            sqlmodel_entity_select=all(q.sqlmodel_entity_select for q in queries))
+            sqlmodel_entity_select=all(q.sqlmodel_entity_select for q in queries),
+            key_origins=self._common_lists([q.key_origins for q in queries]))
         for spine in self._returned_query_spines:
             self._visited.update(spine)
 
     def _finalize_returned_row(self):
-        if not self.returned_rows or any(row is None for row in self.returned_rows):
+        # Literal `return None` paths return no row; every other path must return one.
+        unknown = sum(row is None for row in self.returned_rows) - self._none_returns
+        if not self.returned_rows or unknown or len(self.returned_rows) == self._none_returns:
             self.returned_row = None
             return
         rows = [row for row in self.returned_rows if row is not None]
         if rows and all(row["model"] == rows[0]["model"] for row in rows):
             self.returned_row = self._merge_row_bindings(rows)
+
+    # ---------- value provenance: config keys and caller rows ----------
+    def _max_depth(self) -> int:
+        return MAX_HELPER_DEPTH + (PRINCIPAL_CHAIN_EXTRA_DEPTH if self.principal_chain else 0)
+
+    def _depth_exhausted(self) -> bool:
+        if self.depth < MAX_HELPER_DEPTH:
+            return False
+        if self.depth < self._max_depth():
+            self.depth_extended = True
+            return False
+        return True
+
+    def _config_index(self):
+        if self.index is None:
+            return None
+        cfg = getattr(self.index, "_config_index", None)
+        if cfg is None:
+            cfg = self.index._config_index = prov.ConfigIndex(self.index)
+        return cfg
+
+    def _cfg_type(self, e, depth=0):
+        """Static type of a settings-object expression: a chain of attributes and
+        properties rooted at `self`, a typed parameter, a module global, a no-argument
+        call, or a local assigned exactly once from one of those."""
+        if depth > 6:
+            return None
+        purity, ctx = self.index.purity, self._pctx()
+        if isinstance(e, ast.Name):
+            if e.id in self._untrackable:
+                return None
+            items = ctx.bindings.get(e.id)
+            if items:
+                if len(items) != 1:
+                    return None
+                kind, payload = items[0]
+                if kind == "assign":
+                    return self._cfg_type(payload[0], depth + 1) if payload[0] is not None else None
+                if kind not in ("self", "param"):
+                    return None
+            return purity.name_type(ctx, e.id)
+        if isinstance(e, ast.Attribute):
+            base = self._cfg_type(e.value, depth + 1)
+            if not base or base[0] != "inst":
+                return None
+            return self._property_type(base[1], e.attr) or purity._field_type(base[1], e.attr)
+        if isinstance(e, ast.Call) and not e.args and not e.keywords:
+            return purity.etype(ctx, e)
+        return None
+
+    def _property_type(self, q, attr):
+        """Return annotation of a plain `@property` `attr`, if every definition of it in
+        q's hierarchy is one and they agree."""
+        purity = self.index.purity
+        hierarchy = purity._hierarchy(q)
+        if hierarchy is None:
+            return None
+        found = []
+        for cls in hierarchy:
+            module, node = purity.class_defs[cls]
+            mctx = purity.module_ctx(module)
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == attr:
+                    if (isinstance(item, ast.AsyncFunctionDef) or len(item.decorator_list) != 1
+                            or purity.identity(mctx, item.decorator_list[0]) != ("builtin", "property")):
+                        return None
+                    found.append(purity.ann_type(mctx, item.returns))
+                elif isinstance(item, (ast.Assign, ast.AnnAssign)) and any(
+                        isinstance(t, ast.Name) and t.id == attr
+                        for t in (item.targets if isinstance(item, ast.Assign) else [item.target])):
+                    return None
+        if not found or any(t is None for t in found) or len(set(found)) != 1:
+            return None
+        return found[0] if found[0][0] == "inst" else None
+
+    def _config_term(self, e):
+        """`config:<SettingsClass>.<FIELD>` for a read of a declared field of a pydantic
+        BaseSettings object that no code outside the class writes (provenance.ConfigIndex)."""
+        if self.index is None or not isinstance(e, ast.Attribute):
+            return None
+        cfg = self._config_index()
+        if not cfg or not cfg.settings:
+            return None
+        t = self._cfg_type(e.value)
+        if not t or t[0] != "inst" or not cfg.declared_field(t[1], e.attr):
+            return None
+        name = f"{air.CONFIG_PREFIX}{t[1]}.{e.attr}"
+        self.ep.params.setdefault(name, air.Param(name, "config", "str", attacker_controlled=False))
+        return air.param(name)
+
+    def _register_config_params(self, preds):
+        for pred in preds:
+            for atom in air.config_atoms(pred):
+                name = atom["eq"][1]["param"]
+                self.ep.params.setdefault(name, air.Param(name, "config", "str", attacker_controlled=False))
+
+    def _server_side(self, e) -> bool:
+        """See provenance.server_side."""
+        return prov.server_side(self._pctx(), self.fn, e, frozenset(self._untrackable))
+
+    def _verified_jwt(self, call) -> bool:
+        """jwt.decode(token, KEY, algorithms=ALGS) with a server-side key and algorithm
+        list and no `options`/`verify` override: its claims were signed by the server."""
+        ident = self.index.purity.identity(self._pctx(), call.func)
+        if not ident or ident[0] != "ext" or ident[1] not in prov.JWT_DECODERS:
+            return False
+        if len(call.args) < 2 or len(call.args) > 3 or any(isinstance(a, ast.Starred) for a in call.args):
+            return False
+        kws = {kw.arg: kw.value for kw in call.keywords}
+        if None in kws or {"options", "verify", "verify_signature"} & set(kws):
+            return False
+        algorithms = call.args[2] if len(call.args) == 3 else kws.get("algorithms")
+        if algorithms is None:
+            return False
+        return self._server_side(call.args[1]) and self._server_side(algorithms)
+
+    def _plain_struct(self, q) -> bool:
+        """A repository class whose instances keep constructor keywords as fields: no
+        custom __init__/__new__/__post_init__, no decorated (validator) methods, not mapped."""
+        purity = self.index.purity
+        hierarchy = purity._hierarchy(q)
+        if hierarchy is None or self.index.purity._class_dynamic(hierarchy):
+            return False
+        for cls in hierarchy:
+            module, node = purity.class_defs[cls]
+            if node.name in self.models:
+                return False
+            mctx = purity.module_ctx(module)
+            for dec in node.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                if purity.identity(mctx, target) not in (("ext", "dataclasses.dataclass"),):
+                    return False
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if item.name in ("__init__", "__new__", "__post_init__", "__setattr__",
+                                     "__getattr__", "__getattribute__", "model_post_init"):
+                        return False
+                    if any(purity.identity(mctx, d) not in (("builtin", "property"), ("builtin", "staticmethod"),
+                                                            ("builtin", "classmethod"))
+                           for d in item.decorator_list):
+                        return False
+        return True
+
+    def _origin(self, e, env=None, depth=0):
+        """Origin of expression e on the current path (provenance module), or None.
+        With `env` (name -> origin) names resolve only through it: the evaluation of a
+        one-expression helper body for its call's arguments."""
+        if e is None or depth > 8 or self.index is None:
+            return None
+        purity, ctx = self.index.purity, self._pctx()
+        if isinstance(e, ast.Await):
+            return self._origin(e.value, env, depth + 1)
+        if isinstance(e, ast.Constant):
+            return prov.NONE if e.value is None else None
+        if isinstance(e, ast.Name):
+            if env is not None:
+                return env.get(e.id)
+            name = e.id
+            if name in self._untrackable:
+                return None
+            if name in self.origins:
+                return self.origins[name]
+            if name in self.secret_params or name in self.credential_params:
+                return prov.SECRET
+            if name == self.principal and not self.principal_rebound:
+                return ("caller", frozenset(), True)
+            if name in self.values and air.is_config_term(self.values[name]):
+                return prov.CONFIG
+            if (self.helper_mode and name in self.ep.params and not name.startswith(air.CONFIG_PREFIX)
+                    and [k for k, _ in ctx.bindings.get(name, [])] == ["param"]):
+                return ("params", frozenset({name}))
+            return None
+        if isinstance(e, ast.IfExp):
+            return prov.join(self._origin(e.body, env, depth + 1), self._origin(e.orelse, env, depth + 1))
+        if isinstance(e, ast.BoolOp) and isinstance(e.op, ast.Or):
+            # `a or b` evaluates to one of its operands.
+            return prov.join_all(self._origin(v, env, depth + 1) for v in e.values)
+        if isinstance(e, ast.Attribute):
+            if env is None and self._config_term(e) is not None:
+                return prov.CONFIG
+            base = self._origin(e.value, env, depth + 1)
+            if base is None:
+                return None
+            if base[0] == "caller":
+                return self._row_field_origin(base)
+            if base[0] == "struct":
+                return dict(base[2]).get(e.attr)
+            if base in (prov.CRED, prov.CONFIG):
+                return base
+            return None
+        if isinstance(e, ast.Subscript):
+            base = self._origin(e.value, env, depth + 1)
+            if base is None or not isinstance(e.slice, ast.Constant):
+                return None
+            if base[0] == "callers" and isinstance(e.slice.value, int):
+                return ("caller", base[1], False)
+            if base in (prov.CRED, prov.CONFIG) and isinstance(e.slice.value, str):
+                return base
+            return None
+        if not isinstance(e, ast.Call) or any(isinstance(a, ast.Starred) for a in e.args) \
+                or any(kw.arg is None for kw in e.keywords):
+            return None
+        func = e.func
+        ident = purity.identity(ctx, func)
+        if ident and ident[0] == "ext":
+            if ident[1] in prov.JWT_DECODERS:
+                return prov.CRED if env is None and self._verified_jwt(e) else None
+            if ident[1] in prov.HASHES and len(e.args) == 1 and not e.keywords:
+                return self._preserving(self._origin(e.args[0], env, depth + 1))
+            if ident[1] == "uuid.UUID" and len(e.args) == 1 and not e.keywords:
+                return self._preserving(self._origin(e.args[0], env, depth + 1))
+            return None
+        if ident == ("builtin", "str") and len(e.args) == 1 and not e.keywords:
+            return self._preserving(self._origin(e.args[0], env, depth + 1))
+        if ident and ident[0] == "class" and not e.args and self._plain_struct(ident[1]):
+            fields = tuple(sorted((kw.arg, o) for kw in e.keywords
+                                  if (o := self._origin(kw.value, env, depth + 1)) is not None))
+            return ("struct", ident[1], fields)
+        if ident and ident[0] == "func" and env is None:
+            return self._pure_helper_origin(ident[1], e, depth)
+        if isinstance(func, ast.Attribute):
+            base_ident = purity.identity(ctx, func.value)
+            if (base_ident and base_ident[0] == "class" and func.attr in ("model_validate", "from_orm")
+                    and len(e.args) == 1 and all(kw.arg in ("from_attributes", "strict") for kw in e.keywords)
+                    and base_ident[1] not in self.models):
+                # A DTO copy of a row keeps the row's identity (its id is copied).
+                inner = self._origin(e.args[0], env, depth + 1)
+                return inner if inner is not None and inner[0] == "caller" else None
+            receiver = self._origin(func.value, env, depth + 1)
+            if receiver is None:
+                return None
+            if func.attr == "get" and 1 <= len(e.args) <= 2 and not e.keywords \
+                    and isinstance(e.args[0], ast.Constant) and isinstance(e.args[0].value, str) \
+                    and receiver in (prov.CRED, prov.CONFIG):
+                if len(e.args) == 2 and not isinstance(e.args[1], ast.Constant):
+                    return None
+                return receiver
+            if func.attr == "encode" and all(isinstance(a, ast.Constant) for a in e.args) and not e.keywords:
+                return self._preserving(receiver)
+            if func.attr in ("hexdigest", "digest") and not e.args and not e.keywords:
+                return self._preserving(receiver)
+        return None
+
+    def _row_field_origin(self, row_origin):
+        """Origin of a column of a row with origin ("caller", eids, principal): verified
+        (CRED) when every read it may come from was keyed by a credential or config,
+        deferred (`rowfield`) while some read's key is still a helper parameter."""
+        pairs = set()
+        effects = {getattr(e, "_analysis_id", None): e for e in self.ep.effects}
+        for eid in row_origin[1]:
+            effect = effects.get(eid)
+            key = getattr(effect, "_key_origin", None) if effect is not None else None
+            if key in (prov.CRED, prov.CONFIG):
+                continue
+            if key is None or key[0] != "params":
+                return None
+            pairs |= key[1]
+        if not row_origin[1] and not row_origin[2]:
+            return None
+        return ("rowfield", frozenset(pairs)) if pairs else prov.CRED
+
+    @staticmethod
+    def _preserving(o):
+        """Origin through a credential-preserving transform (hash, encode, str)."""
+        if o in (prov.SECRET, prov.CRED, prov.CONFIG) or (o is not None and o[0] == "params"):
+            return o
+        return None
+
+    def _pure_helper_origin(self, qualified, call, depth):
+        """A repository function whose body is a single `return EXPR`: the origin of EXPR
+        with its parameters bound to this call's arguments."""
+        ref = self.index.functions.get(qualified)
+        if ref is None or ref.owner_class or ref.node.decorator_list or isinstance(ref.node, ast.AsyncFunctionDef):
+            return None
+        body = [stmt for stmt in ref.node.body
+                if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))]
+        if len(body) != 1 or not isinstance(body[0], ast.Return) or body[0].value is None:
+            return None
+        bound = self._bound_arguments(ref.node, call)
+        env = {name: self._origin(actual, None, depth + 1) for name, actual in bound.items()}
+        saved = (self.module, self.fn, self.owner_class)
+        self.module, self.fn, self.owner_class = ref.module, ref.node, None
+        try:
+            return self._origin(body[0].value, env, depth + 1)
+        finally:
+            self.module, self.fn, self.owner_class = saved
+
+    def _conjunct_key(self, condition, model):
+        """Key origin of one top-level filter conjunct `Model.col == value`."""
+        if not (isinstance(condition, ast.Compare) and len(condition.ops) == 1
+                and isinstance(condition.ops[0], ast.Eq)):
+            return None
+        for column, value in ((condition.left, condition.comparators[0]),
+                              (condition.comparators[0], condition.left)):
+            if (isinstance(column, ast.Call) and self.index and len(column.args) == 1
+                    and self._sql_wrapper(column) == "col"):
+                column = column.args[0]
+            if isinstance(column, ast.Attribute) and self._model_of(column) == model:
+                return prov.key_of(self._origin(value), column.attr)
+        return None
+
+    def _resolve_key(self, key, bound):
+        """A helper effect's key origin in this caller: its parameter keys resolved
+        through the call's arguments."""
+        if key is None or key in (prov.CRED, prov.CONFIG):
+            return key
+        resolved = []
+        for param, column in key[1]:
+            actual = bound.get(param)
+            resolved.append(prov.key_of(self._origin(actual), column) if actual is not None else None)
+        return prov.combine_keys(resolved)
+
+    def _map_origin(self, origin, bound, id_map):
+        """A callee's returned origin in this caller: effect ids through id_map,
+        parameters through the call's arguments."""
+        if origin is None:
+            return None
+        tag = origin[0]
+        if tag in ("none", "secret", "cred", "config"):
+            return origin
+        if tag == "rowfield":
+            key = self._resolve_key(("params", origin[1]), bound)
+            if key in (prov.CRED, prov.CONFIG):
+                return prov.CRED
+            return ("rowfield", key[1]) if key is not None else None
+        if tag in ("caller", "callers"):
+            eids = set()
+            for eid in origin[1]:
+                copied = id_map.get(eid)
+                if copied is None or copied.kind != "read":
+                    return None
+                eids.add(copied._analysis_id)
+            if tag == "callers":
+                return ("callers", frozenset(eids))
+            if origin[2]:
+                # The callee returns the principal it was handed: role "principal" is
+                # assigned only when the argument is this function's own principal.
+                return ("caller", frozenset(eids), True)
+            return ("caller", frozenset(eids), False)
+        if tag == "params":
+            return prov.join_all(self._origin(bound[p]) if p in bound else None for p in origin[1])
+        if tag == "struct":
+            fields = tuple(sorted((k, m) for k, v in origin[2]
+                                  if (m := self._map_origin(v, bound, id_map)) is not None))
+            return ("struct", origin[1], fields)
+        return None
+
+    def _return_origin(self, s, returned):
+        value = s.value
+        if value is None or (isinstance(value, ast.Constant) and value.value is None):
+            return prov.NONE
+        synthetic = f"{_RETURNED}:{s.lineno}:{s.col_offset}"
+        if synthetic in self.origins:
+            return self.origins.pop(synthetic)
+        if returned is not None and returned.get("effect") is not None:
+            effect = returned["effect"]
+            if effect.kind == "read" and isinstance(value, (ast.Call, ast.Await)):
+                # `return <direct query>.first()`: this read's row.
+                return ("caller", frozenset({effect._analysis_id}), False)
+        return self._origin(value)
+
+    def _finalize_returned_origin(self):
+        if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(self.fn)):
+            self.returned_origin = None
+            return
+        joined = prov.join_all(self.return_origins) if self.return_origins else None
+        self.returned_origin = None if joined == prov.NONE else joined
+
+    def _security_scheme(self, dep_module, dep, param) -> bool:
+        """`dep` names a module-level fastapi.security credential extractor (or an
+        instance of a repository subclass of one).  As for `_required_api_key_source`, a
+        query-string extractor counts only for a parameter named as a credential."""
+        purity = self.index.purity
+        target = self.index.resolve_name(dep_module, dep)
+        factory = self.index.aliases.get(target)
+        if not isinstance(factory, ast.Call):
+            return False
+        module = target.rpartition(".")[0]
+        ident = purity.identity(purity.module_ctx(module), factory.func)
+        seen = set()
+        while ident and ident not in seen:
+            seen.add(ident)
+            if ident[0] == "ext":
+                if ident[1].endswith("APIKeyQuery") and param not in CREDENTIAL_FIELDS:
+                    return False
+                return ident[1] in prov.SECURITY_SCHEMES
+            if ident[0] != "class":
+                return False
+            parents = [b for b in purity.bases.get(ident[1], []) if b is not None]
+            if len(parents) != 1:
+                return False
+            ident = parents[0]
+        return False
 
     # ---------- signature: principal, db, params ----------
     def _signature(self):
@@ -1394,6 +1919,10 @@ class _FunctionAnalyzer:
                 dep_module = self.index.annotation_dependency_module(
                     self.module, arg.annotation) or self.module
             policy_dep = self.policy and dep in self.policy.principal_dependencies
+            if (dep and dep != "?" and self.index is not None and self.analyze_dependencies
+                    and self._security_scheme(dep_module, dep, arg.arg)):
+                # FastAPI fills it from the request's credential (header, query, cookie).
+                self.secret_params.add(arg.arg)
             if dep and self.index is not None and self.index.assumptions:
                 # `principal: true` in the assumptions file, bound by the dependency's
                 # resolved identity: "this dependency returns the authenticated caller".
@@ -1405,6 +1934,12 @@ class _FunctionAnalyzer:
             policy_type = self.policy and annotation_name in self.policy.principal_types
             superuser_dep = self.policy and dep in self.policy.superuser_dependencies
             superuser_type = self.policy and annotation_name in self.policy.superuser_types
+            if dep and self.index and self.ep.method == "DEPENDENCY":
+                source = self._required_api_key_source(arg, default, dep_module, dep)
+                if source:
+                    self.credential_params.add(arg.arg)
+                    self.ep.params[arg.arg] = air.Param(arg.arg, source, "str")
+                    continue
             if dep is not None:
                 low = dep.lower()
                 # A parameter typed as a policy-protected resource (a model with rules,
@@ -1435,11 +1970,10 @@ class _FunctionAnalyzer:
                         self.global_assumed_from = f"principal dependency {dep}"
                         self._assume(f"superuser:{dep}",
                                      f"dependency {dep} is declared to admit superusers only (policy)")
-                    if not (policy_dep or superuser_dep):
-                        # Chosen by NAME only, not declared in the policy.  The name is
-                        # not evidence of what the body does: verify it before the body
-                        # of the endpoint is analyzed (see _analyze_dependency).
-                        self.unverified_principals.append((arg.arg, dep, dep_module))
+                    if not superuser_dep and (not policy_dep or (self.policy and dep in self.policy.principal_dependencies)):
+                        # Trusting the returned identity does not exempt other reads
+                        # or writes in the dependency from the endpoint policy.
+                        self.principal_dependencies.append((arg.arg, dep, dep_module))
                 elif any(k in low for k in ("db", "session")):
                     self.db_vars.add(arg.arg)
                 else:
@@ -1464,8 +1998,38 @@ class _FunctionAnalyzer:
                 self.ep.params[arg.arg] = air.Param(arg.arg, "path", TYPE_MAP.get(short, "other"))
             elif short in TYPE_MAP or short is None or self.helper_mode:
                 self.ep.params[arg.arg] = air.Param(arg.arg, "query", TYPE_MAP.get(short, "other"))
+                if self.ep.method == "DEPENDENCY" and arg.arg in CREDENTIAL_FIELDS:
+                    self.credential_params.add(arg.arg)
             else:
                 self.body_vars.add(arg.arg)
+
+    def _required_api_key_source(self, arg, default, dep_module, dep):
+        """Recognize the required FastAPI credential extractor by binding identity."""
+        purity = self.index.purity
+        ctx = purity.module_ctx(dep_module)
+        target = self.index.resolve_name(dep_module, dep)
+        module, _, leaf = target.rpartition(".")
+        factory = self.index.aliases.get(target)
+        marker = default if default is not None else arg.annotation
+        if (isinstance(marker, ast.Subscript) and isinstance(marker.slice, ast.Tuple)
+                and len(marker.slice.elts) == 2 and purity.identity(ctx, marker.value) in {
+                    ("ext", "typing.Annotated"), ("ext", "typing_extensions.Annotated")}):
+            marker = marker.slice.elts[1]
+        if (isinstance(marker, ast.Call) and len(marker.args) == 1
+                and not marker.keywords and isinstance(marker.args[0], ast.Name)
+                and purity.identity(ctx, marker.func) in {("ext", "fastapi.Depends"), ("ext", "fastapi.Security")}
+                and purity.identity(ctx, marker.args[0]) == ("global", target)
+                and purity.module_bind_count.get((module, leaf)) == 1
+                and isinstance(factory, ast.Call) and not factory.args
+                and all(kw.arg in {"name", "scheme_name", "description"} for kw in factory.keywords)
+                and [kind for kind, _ in self._pctx().bindings.get(arg.arg, [])] == ["param"]
+                and arg.arg not in self._untrackable):
+            constructor = purity.identity(purity.module_ctx(module), factory.func)
+            if constructor == ("ext", "fastapi.security.APIKeyHeader"):
+                return "header"
+            if constructor == ("ext", "fastapi.security.APIKeyQuery") and arg.arg in CREDENTIAL_FIELDS:
+                return "query"
+        return None
 
     @staticmethod
     def _depends_target(node):
@@ -1513,12 +2077,32 @@ class _FunctionAnalyzer:
                 # `Model.col` is a column of the query being built; outside a query
                 # (an `if` test) it names no row at all.
                 return _FieldTerm(e.attr, None if query_model is not None else "?")
+            if query_model and self.index:
+                purity = self.index.purity
+                identity = purity.identity(self._pctx(), e.value)
+                if identity and identity[0] == "class" and purity.bases.get(identity[1]) == [
+                        ("builtin", "str"), ("ext", "enum.Enum")]:
+                    _, enum = purity.class_defs[identity[1]]
+                    # Restrict to plain enums whose names and serialized values
+                    # coincide. Custom constructors and aliases change that mapping.
+                    if (not enum.decorator_list and not enum.keywords and all(
+                            isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                            and isinstance(stmt.targets[0], ast.Name)
+                            and not stmt.targets[0].id.startswith("_")
+                            and isinstance(stmt.value, ast.Constant)
+                            and stmt.value.value == stmt.targets[0].id for stmt in enum.body)
+                            and any(stmt.targets[0].id == e.attr for stmt in enum.body)):
+                        return air.const(e.attr)
             if base in self.rows or base in self.creates:
                 if query_model is not None:
                     # Selector/field context: `other_row.x` is a value we cannot express,
                     # NOT field x of the row being selected.
                     return None
                 return _FieldTerm(e.attr, base)
+        if isinstance(e, ast.Attribute):
+            config = self._config_term(e)
+            if config is not None:
+                return config
         if isinstance(e, ast.Call) and self._sql_wrapper(e) == "col" and len(e.args) == 1:
             return self.term(e.args[0], query_model=query_model)
         # AIR has no conversion operator. A conversion can change an identifier
@@ -1545,15 +2129,15 @@ class _FunctionAnalyzer:
             return identity[1].rsplit(".", 1)[1]
         return None
 
-    def _sql_null_test(self, column, model):
+    def _sql_column(self, column, model):
         purity, ctx = self.index.purity, self._pctx()
         if (isinstance(column, ast.Call) and len(column.args) == 1 and not column.keywords
                 and purity.identity(ctx, column.func) == ("ext", "sqlmodel.col")):
             column = column.args[0]
         if (not isinstance(column, ast.Attribute) or self._model_of(column) != model
                 or purity.etype(ctx, column) != ("sqlexpr",)):
-            raise _Unsupported("null test on unresolved or different table column")
-        return air.eq(air.fld(column.attr), air.const(None))
+            raise _Unsupported("unresolved or different table column")
+        return air.fld(column.attr)
 
     def cond(self, e, query_model=None):
         """Predicate for a filter/where clause."""
@@ -1562,16 +2146,35 @@ class _FunctionAnalyzer:
         if (query_model and self.index and isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)
                 and e.func.attr == "is_" and len(e.args) == 1 and not e.keywords
                 and isinstance(e.args[0], ast.Constant) and e.args[0].value is None):
-            return self._sql_null_test(e.func.value, query_model)
+            return air.eq(self._sql_column(e.func.value, query_model), air.const(None))
+        if (query_model and self.index and isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)
+                and e.func.attr == "in_" and len(e.args) == 1 and not e.keywords
+                and isinstance(e.args[0], (ast.Tuple, ast.List))):
+            column = self._sql_column(e.func.value, query_model)
+            # IN is a disjunction. Even one unknown member precludes narrowing
+            # to the remaining members. Bound expansion to keep DNF manageable.
+            items = e.args[0].elts
+            if len(items) <= 8 and all(isinstance(item, ast.Constant)
+                                       and type(item.value) in (str, int, bool) for item in items):
+                return air.or_(*(air.eq(column, air.const(item.value)) for item in items))
+        if (query_model and self.index and isinstance(e, ast.Compare)
+                and len(e.ops) == 1 and isinstance(e.ops[0], ast.NotEq)
+                and isinstance(e.comparators[0], ast.Constant)):
+            # AIR has no disequality. Within a SQL disjunction this branch
+            # still has its other conjuncts, e.g. (a == X & b != Y) | c IN S.
+            self._sql_column(e.left, query_model)
+            self.ep.unmodeled_checks.append(air.UnmodeledCheck(
+                f"query filter dropped: {ast.unparse(e)[:120]}", e.lineno))
+            return True
         if isinstance(e, ast.Compare) and len(e.ops) == 1 and isinstance(e.ops[0], ast.Eq):
             if (query_model and self.index and isinstance(e.comparators[0], ast.Constant)
                     and e.comparators[0].value is None):
-                return self._sql_null_test(e.left, query_model)
+                return air.eq(self._sql_column(e.left, query_model), air.const(None))
             a = self.term(e.left, query_model=query_model)
             b = self.term(e.comparators[0], query_model=query_model)
             if a is None or b is None:
                 raise _Unsupported("filter term")
-            return air.eq(a, b)
+            return True if query_model and a == b else air.eq(a, b)
         if isinstance(e, ast.BoolOp):
             # Python's and/or truth-test operands and return a single operand.
             # They do not construct SQL AND/OR expressions inside where().
@@ -1649,6 +2252,8 @@ class _FunctionAnalyzer:
             return air.eq(t, air.const("true"))
         if isinstance(e, (ast.Call, ast.Await)):
             guard = self._synth_call_guard(e)
+            if guard is None:
+                guard = self._summary_guard(e, "bool")
             if guard is not None:
                 return guard
         raise _Unsupported("guard")
@@ -1677,6 +2282,104 @@ class _FunctionAnalyzer:
                 or len(call.args) > len(fn.args.posonlyargs) + len(fn.args.args)):
             return None
         return ref
+
+    def _summary_guard(self, expr, mode):
+        summaries = self.summaries
+        if (not isinstance(summaries, Summaries) or self.index is None
+                or (self.inside_with and mode == "raises")
+                or not (summaries.guards or summaries.rejections or summaries.candidates is not None)):
+            return None
+        awaited = isinstance(expr, ast.Await)
+        call = expr.value if awaited else expr
+        if not isinstance(call, ast.Call) or self._helper_key(call) is not None:
+            return None
+        ref, bound_method = self._strict_ref(call)
+        if ref:
+            fn = ref.node
+            symbol = ".".join(x for x in (ref.module, ref.owner_class, fn.name) if x)
+        else:
+            symbol = self.index.purity.call_symbol(self._pctx(), call)
+            if symbol is None and (mode == "bool" or any(o.line == call.lineno for o in self.ep.opaque)):
+                symbol = ast.unparse(call.func)
+        if summaries.candidates is not None and symbol:
+            note = air.UnmodeledCheck(ast.unparse(expr)[:120], call.lineno, oracle_target=symbol)
+            if note not in self.ep.unmodeled_checks:
+                self.ep.unmodeled_checks.append(note)
+            summaries.candidates.setdefault(symbol, ref)
+        if ref is None:
+            if symbol in summaries.rejections:
+                self.ep.unmodeled_checks.append(air.UnmodeledCheck(
+                    f"{symbol}: {summaries.rejections[symbol]}", call.lineno))
+            return None
+        summary = summaries.guards.get(symbol)
+        reason = summaries.rejections.get(symbol)
+        if summary is not None and summary.mode == mode:
+            if symbol not in self.index.guard_sources:
+                try:
+                    current = source_for(self.index.repo, ref.file, symbol)
+                except (ValueError, SyntaxError):
+                    current = None
+                self.index.guard_sources[symbol] = current
+            if self.index.guard_sources[symbol] != summary.source:
+                reason = "stale summary"
+            elif (awaited != isinstance(fn, ast.AsyncFunctionDef)
+                  or not self.index.purity._decorators_ok(ref.module, fn, ref.owner_class)
+                  or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(fn))):
+                reason = "unbindable summary: unsupported call convention"
+            else:
+                pred = self._bind_guard(summary, fn, call, bound_method)
+                if pred is not None:
+                    key = f"summary:{symbol}"
+                    if summary.status == "reviewed":
+                        key = "reviewed:" + key
+                    else:
+                        self.ep.uses_assumed_guard = True
+                    self._assume(key, f"{summary.status} guard summary for {symbol}")
+                    return pred
+                reason = "unbindable summary"
+        if reason:
+            note = air.UnmodeledCheck(f"{symbol}: {reason}", call.lineno)
+            if note not in self.ep.unmodeled_checks:
+                self.ep.unmodeled_checks.append(note)
+        return None
+
+    def _bind_guard(self, summary, fn, call, bound_method):
+        args = fn.args
+        if (args.vararg or args.kwarg or any(isinstance(a, ast.Starred) for a in call.args)
+                or any(k.arg is None for k in call.keywords)):
+            return None
+        positional = [*args.posonlyargs, *args.args]
+        param = inspect.Parameter
+        params = []
+        for i, arg in enumerate(positional):
+            kind = param.POSITIONAL_ONLY if i < len(args.posonlyargs) else param.POSITIONAL_OR_KEYWORD
+            default = None if i >= len(positional) - len(args.defaults) else param.empty
+            params.append(param(arg.arg, kind, default=default))
+        if bound_method:
+            params = params[1:]
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+            params.append(param(arg.arg, param.KEYWORD_ONLY, default=None if default else param.empty))
+        if [p.name for p in params] != summary.source.args:
+            return None
+        keywords = {k.arg: k.value for k in call.keywords}
+        if len(keywords) != len(call.keywords):
+            return None
+        try:
+            inspect.Signature(params).bind(*call.args, **keywords)
+        except (TypeError, ValueError):
+            return None
+        bound = self._bound_arguments(fn, call, bound_method)
+        for arg, default in [*zip(reversed(positional), reversed(args.defaults)),
+                             *zip(args.kwonlyargs, args.kw_defaults)]:
+            if isinstance(default, ast.Constant):
+                bound.setdefault(arg.arg, default)
+
+        def bind_field(name, attr):
+            formal = ast.Attribute(value=ast.Name(id=name), attr=attr)
+            return self.term(self._guard_operand(formal, bound))
+
+        return instantiate(summary.guard, lambda n: self.term(self._guard_operand(ast.Name(id=n), bound)),
+                           bind_field)
 
     def _synth_call_guard(self, call, ctx=None, outer_bound=None, enclosing=()):
         """Compile the truthy path of a module-level boolean helper."""
@@ -1845,6 +2548,7 @@ class _FunctionAnalyzer:
                 return _QueryState(
                     state.model, list(state.conds), state.terminal,
                     state.executed, state.effect_emitted, state.sqlmodel_entity_select,
+                    list(state.key_origins),
                 )
             return None
         if not isinstance(e, ast.Call):
@@ -1883,6 +2587,8 @@ class _FunctionAnalyzer:
             self._mark_unresolved_uses(e.args[1], "row selector")
             term = self.term(e.args[1], query_model=model)
             key = self.index.purity.scalar_primary_key(self._pctx(), e.args[0]) if self.index else None
+            if key:
+                state.key_origins.append(prov.key_of(self._origin(e.args[1]), key))
             if key and term is not None:
                 state.conds.append(air.eq(air.fld(key), term))
             else:
@@ -1924,6 +2630,7 @@ class _FunctionAnalyzer:
                 if isinstance(condition, ast.Call) and condition.args and self._sql_wrapper(condition) == "and_":
                     pending.extend(reversed(condition.args))
                     continue
+                state.key_origins.append(self._conjunct_key(condition, state.model))
                 try:
                     state.conds.append(self.cond(condition, query_model=state.model))
                 except _Unsupported:
@@ -1933,6 +2640,8 @@ class _FunctionAnalyzer:
         elif f.attr == "filter_by":
             for kw in e.keywords:
                 term = self.term(kw.value, query_model=state.model)
+                if kw.arg:
+                    state.key_origins.append(prov.key_of(self._origin(kw.value), kw.arg))
                 if kw.arg and term is not None:
                     state.conds.append(air.eq(air.fld(kw.arg), term))
         elif f.attr in ("delete", "update"):
@@ -1977,6 +2686,9 @@ class _FunctionAnalyzer:
                 if self._try_throw_collectors:
                     self._try_throw_collectors[-1].append(self._snapshot())
                 if not falls_through:
+                    if id(s) in self._decided_exits:
+                        # Unreachable under the binding-init premise that decided `s`.
+                        self._mark_pruned(stmts[i + 1:])
                     return False
             return True
         finally:
@@ -2020,8 +2732,7 @@ class _FunctionAnalyzer:
         sources = _field_rows(pred)
         if not sources:
             self.global_guards.append(pred)
-            if test is None:
-                self.void_global_guards.append(pred)
+            self.write_path_guards.append(pred)
         elif len(sources) == 1 and next(iter(sources)) in self.rows:
             row = self.rows[next(iter(sources))]
             if pred not in row["guards"]:
@@ -2128,12 +2839,39 @@ class _FunctionAnalyzer:
             self._model_calls_in(own, s.lineno)
         return falls_through
 
+    def _guarded_with_body(self, body):
+        """A branch may dominate a use inside the body even when __exit__ can
+        suppress the denial and resume outside. Join all throw points at exit."""
+        throw_points = []
+        self._try_throw_collectors.append(throw_points)
+        try:
+            falls = self._block(body)
+        finally:
+            self._try_throw_collectors.pop()
+        if self._try_throw_collectors:
+            self._try_throw_collectors[-1].extend(throw_points)
+        exits = throw_points + ([self._snapshot()] if falls else [])
+        if exits:
+            self._restore(self._merge_states(exits))
+        return bool(exits)
+
     def _stmt_inner(self, s):
         # A walrus anywhere in this statement rebinds its target to an unmodeled value.
         for sub in ast.walk(s):
             if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
                 self._kill(sub.target.id)
         if isinstance(s, ast.If):
+            decided = self._binding_branch(s)
+            if decided is not None:
+                # The test is in Registry.decide's effect-free fragment and its value is
+                # fixed by the binding-init premise (recorded with the pruning): only
+                # the branch it selects can run.
+                taken, pruned = (s.body, s.orelse) if decided[0] else (s.orelse, s.body)
+                self._mark_pruned([s.test, *pruned])
+                falls = self._block(taken) if taken else True
+                if not falls:
+                    self._decided_exits.add(id(s))
+                return falls
             self._model_calls_in([s.test], s.lineno)   # evaluated before either branch
             return self._analyze_if(s)
         if isinstance(s, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
@@ -2166,6 +2904,9 @@ class _FunctionAnalyzer:
                 # __exit__ may suppress a denial and continue after this block.
                 enclosing_with, self.inside_with = self.inside_with, True
                 try:
+                    if isinstance(self.summaries, Summaries) and (
+                            self.summaries.guards or self.summaries.candidates is not None):
+                        return self._guarded_with_body(s.body)
                     return self._block(s.body)
                 finally:
                     self.inside_with = enclosing_with
@@ -2225,6 +2966,8 @@ class _FunctionAnalyzer:
                 self._call(call, s.lineno)
             self._model_calls_in([s.value], s.lineno)
             guard = self._synth_void_guard(s.value)
+            if guard is None and id(call) not in self._inlined_guard_calls:
+                guard = self._summary_guard(s.value, "raises")
             if guard is not None:
                 self._attach_guard(guard, s.lineno)
             return True
@@ -2248,8 +2991,18 @@ class _FunctionAnalyzer:
                     effect = self._record_executed_query(value, built, s.lineno)
                     # SQLModel exec(select(Entity)).first() returns the mapped entity.
                     # A column projection or SQLAlchemy execute(...).first() does not.
-                    if effect and built.terminal is None and built.sqlmodel_entity_select and self._direct_exec_first(value):
+                    if effect and self._is_credential_lookup(value, effect):
+                        effect._credential_lookup_fn = id(self.fn)
                         returned = self._query_row(built, effect, s.lineno)
+                    elif effect and built.terminal is None and built.sqlmodel_entity_select and self._direct_exec_first(value):
+                        returned = self._query_row(built, effect, s.lineno)
+                elif built is None and isinstance(value, ast.Call) and _dotted(value.func) not in self.models:
+                    # `return helper(...)`: the helper's returned row is this function's,
+                    # exactly as for `row = helper(...); return row`.
+                    name = f"{_RETURNED}:{s.lineno}:{s.col_offset}"
+                    self._helper(name, value, s.lineno)
+                    if name in self.rows:
+                        returned = copy.deepcopy(self.rows[name])
                 elif built is None:
                     self._expr_effects(s.value, s.lineno)
                 if built is not None and not built.executed and built.model is not None:
@@ -2259,6 +3012,11 @@ class _FunctionAnalyzer:
                     self.returned_queries.append(None)
             else:
                 self.returned_queries.append(None)
+            if s.value is None or (isinstance(s.value, ast.Constant) and s.value.value is None):
+                # `return None` hands back no row at all, so it cannot contradict the
+                # binding of the rows other paths return (see _finalize_returned_row).
+                self._none_returns += 1
+            self.return_origins.append(self._return_origin(s, returned))
             self.returned_rows.append(returned)
             self.return_states.append(self._snapshot())
             return False
@@ -2290,7 +3048,15 @@ class _FunctionAnalyzer:
             self.var_types.pop(name, None)
             alias_model, alias_column = self.model_aliases.get(name), self.column_aliases.get(name)
             origins = self.run_models.get(value.id) if isinstance(value, ast.Name) else None
+            prior_origin = self._origin(value)       # evaluated before the name is rebound
+            self.origins.pop(name, None)
+            self._pending_origin = None
             models = self._assign_name(target, value, line) or origins or frozenset()
+            if name not in self.origins:
+                new_origin = self._pending_origin or prior_origin
+                if new_origin is not None:
+                    self.origins[name] = new_origin
+            self._pending_origin = None
             row = self.rows.get(name)
             if row is not None and row is not before[0]:
                 models = models | {row["model"]}
@@ -2345,6 +3111,9 @@ class _FunctionAnalyzer:
                     q.terminal or "read", q.model, selector,
                     list(self.global_guards), line,
                 )
+                effect._key_origin = prov.combine_keys(q.key_origins)
+                if self._is_credential_lookup(value, effect):
+                    effect._credential_lookup_fn = id(self.fn)
                 q.effect_emitted = True
             checked = self.access_loads.get(id(value))
             if checked and effect and selector == air.eq(air.fld("id"), air.param(checked[0])):
@@ -2353,6 +3122,15 @@ class _FunctionAnalyzer:
                 effect.assumed_from = provenance
             else:
                 checked = None
+            if q.terminal is None and effect is not None:
+                # The row (or result list) this read fetched.  Whether it is the
+                # caller's is decided from the read's key origin where it is consumed.
+                eid = frozenset({effect._analysis_id})
+                if self._returns_row(value):
+                    self._pending_origin = ("caller", eid, False)
+                elif isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) \
+                        and value.func.attr == "all":
+                    self._pending_origin = ("callers", eid)
             if q.terminal is None and self._returns_row(value):
                 self.rows[target.id] = self._query_row(q, effect, line)
                 if checked:
@@ -2807,6 +3585,8 @@ class _FunctionAnalyzer:
             return air.and_(*parts) if kind == "and" else air.or_(*parts)
 
         def term(item):
+            if air.is_config_term(item):
+                return item       # server configuration: the same value in every caller
             if isinstance(item, dict) and "param" in item:
                 actual = bound.get(item["param"])
                 actual_term = self.term(actual) if actual is not None else None
@@ -2825,14 +3605,15 @@ class _FunctionAnalyzer:
             return air.member(value[0], subject, obj) if subject is not None and obj is not None else True
         return True
 
-    def _analyze_repo_helper(self, ref, var, call, line, skip_first: bool = False):
+    def _analyze_repo_helper(self, ref, var, call, line, skip_first=False, *, propagate_guards=True):
         qualified = ".".join(x for x in (ref.module, ref.owner_class, ref.node.name) if x)
-        if self.depth >= MAX_HELPER_DEPTH or qualified in self.call_stack:
+        if qualified in self.call_stack or self._depth_exhausted():
             self._opaque(f"{qualified}(...)", "recursion_or_depth_limit", line, target=qualified)
             return frozenset()
         analysis, bound = self._helper_analysis(ref, call, skip_first)
         self._apply_helper_analysis(analysis, bound, var, line,
-                                    self.index.purity.call_target(self._pctx(), call), call, ref.file)
+                                    self.index.purity.call_target(self._pctx(), call), call, ref.file,
+                                    propagate_guards=propagate_guards)
         if analysis.returned_query is not None:
             # The helper hands back a statement that nothing here tracks: whoever
             # executes it does so outside the model.
@@ -2852,7 +3633,7 @@ class _FunctionAnalyzer:
         if ref is None or not self.index.purity._decorators_ok(ref.module, ref.node, ref.owner_class):
             return None
         qualified = ".".join(x for x in (ref.module, ref.owner_class, ref.node.name) if x)
-        if self.depth >= MAX_HELPER_DEPTH or qualified in self.call_stack:
+        if qualified in self.call_stack or self._depth_exhausted():
             return None
         analysis, bound = self._helper_analysis(ref, call, bound_method)
         if analysis.returned_query is None:
@@ -2864,6 +3645,7 @@ class _FunctionAnalyzer:
         # A condition whose helper-parameter terms cannot be expressed here widens to True.
         conds = [self._substitute_pred(c, bound) for c in state.conds]
         state.conds = [c for c in conds if c is not True]
+        state.key_origins = [self._resolve_key(k, bound) for k in state.key_origins]
         state.executed = False
         state.effect_emitted = False
         self._helper_queries[id(call)] = state
@@ -2904,7 +3686,7 @@ class _FunctionAnalyzer:
             (name, repr((self.rows[bound[name].id]["model"], self.rows[bound[name].id]["selector"],
                          self.rows[bound[name].id]["guards"])))
             for name, role in roles if role.startswith("row:")))
-        cache_key = (qualified, tuple(sorted(roles)), skip_first, seeds)
+        cache_key = (qualified, tuple(sorted(roles)), skip_first, seeds, self.principal_chain)
         analysis = self.index.summary_cache.get(cache_key)
 
         if analysis is None:
@@ -2914,6 +3696,7 @@ class _FunctionAnalyzer:
                 depth=self.depth + 1, call_stack=self.call_stack | {qualified}, helper_mode=True,
                 analyze_dependencies=False,
             )
+            child.principal_chain = self.principal_chain
             child.owner_class = ref.owner_class
             if ref.owner_class:
                 child.db_vars.update({"self.session", "self.db"})
@@ -2956,8 +3739,15 @@ class _FunctionAnalyzer:
                 copy.deepcopy(child.ep.effects), copy.deepcopy(child.ep.opaque),
                 copy.deepcopy(child.ep.unmodeled_checks), copy.deepcopy(child.returned_row),
                 copy.deepcopy(row_guards), dict(child.ep.assumptions),
-                copy.deepcopy(child.returned_query), frozenset(child.returned_models),
+                copy.deepcopy(child.returned_query), frozenset(child.returned_models), child.ep.uses_assumed_guard,
+                child.returned_origin,
             )
+            if child.depth_extended:
+                analysis.assumptions = dict(analysis.assumptions)
+                analysis.assumptions.setdefault(
+                    "depth:principal-chain",
+                    f"helpers below a principal dependency analyzed beyond depth {MAX_HELPER_DEPTH} "
+                    f"(up to {MAX_HELPER_DEPTH + PRINCIPAL_CHAIN_EXTRA_DEPTH})")
             self.index.summary_cache[cache_key] = copy.deepcopy(analysis)
         return analysis, bound
 
@@ -2979,7 +3769,8 @@ class _FunctionAnalyzer:
                 return None
         return entry
 
-    def _apply_helper_analysis(self, analysis, bound, var, line, symbol, call, source_file):
+    def _apply_helper_analysis(self, analysis, bound, var, line, symbol, call, source_file,
+                               *, propagate_guards=False):
         site = self._call_site(call)
         self.ep.helper_sites.add(site)
         copied_effects = []
@@ -2993,6 +3784,8 @@ class _FunctionAnalyzer:
                 *self.global_guards,
                 *(self._substitute_pred(g, bound) for g in copied.guards),
             ]
+            copied._key_origin = self._resolve_key(getattr(effect, "_key_origin", None), bound)
+            self._register_config_params([copied.selector, *copied.guards])
             if scope and copied.kind == "read":
                 copied.guards.append(air.member(scope.claim["relation"], air.principal(self.policy.id_attr),
                                                 air.param(scope.claim["object_param"])))
@@ -3013,11 +3806,13 @@ class _FunctionAnalyzer:
                 opaque.target, opaque.origin, (*opaque.via, symbol) if symbol else opaque.via, site))
         for check in analysis.unmodeled_checks:
             self.ep.unmodeled_checks.append(air.UnmodeledCheck(
-                check.expression, line, check.origin or f"{source_file}:{check.line}", site))
+                check.expression, line, check.origin or f"{source_file}:{check.line}", site,
+                check.oracle_target))
+        self.ep.uses_assumed_guard |= analysis.uses_assumed_guard
         for key, reason in analysis.assumptions.items():
             self._assume(key, reason)  # whatever the helper's model assumed, the caller assumes
 
-        for param_name, guards in analysis.row_guards.items():
+        for param_name, guards in (analysis.row_guards.items() if propagate_guards else ()):
             actual = bound.get(param_name)
             if not isinstance(actual, ast.Name) or actual.id not in self.rows:
                 continue
@@ -3026,7 +3821,12 @@ class _FunctionAnalyzer:
                 instantiated = self._substitute_pred(guard, bound)
                 if instantiated is not True:
                     row["guards"].append(instantiated)
+                    self._inlined_guard_calls.add(id(call))
 
+        if var != "_ret":
+            mapped = self._map_origin(analysis.returned_origin, bound, effect_by_child_id)
+            if mapped is not None and mapped != prov.NONE:
+                self.origins[var] = mapped
         if analysis.returned_row is not None and var != "_ret":
             row = copy.deepcopy(analysis.returned_row)
             row["selector"] = self._substitute_pred(row["selector"], bound)
@@ -3039,6 +3839,11 @@ class _FunctionAnalyzer:
             row["read_emitted"] = True
             row["effect"] = effect_by_child_id.get(row.get("effect_id"))
             row["effect_id"] = getattr(row["effect"], "_analysis_id", None)
+            if scope and row["effect"] is not None and row["effect"].kind == "read":
+                # The site's read scope already constrains that read; keep it when the
+                # row's guards are synced back onto its effect.
+                row["guards"].append(air.member(scope.claim["relation"], air.principal(self.policy.id_attr),
+                                                air.param(scope.claim["object_param"])))
             self.rows[var] = row
 
     def _dependency_declaration(self, dep_name, qualified, ref) -> str | None:
@@ -3083,16 +3888,9 @@ class _FunctionAnalyzer:
         guards it enforces, mapped onto the endpoint variable `var`. If the dependency
         loads a resource we cannot see into, mark it opaque (UNKNOWN), never silent.
 
-        `as_principal`: `var` was taken to be the caller because of the dependency's NAME
-        only.  That choice must not hide anything the dependency does:
-          * unreadable body            -> opaque, the endpoint cannot be SAFE;
-          * provably touches no table  -> a plain principal, nothing to add;
-          * touches tables and itself depends on a principal -> it is a resource
-            loader, not the caller: demoted to an ordinary dependency;
-          * touches tables, no principal of its own -> stays the principal, but every
-            effect in its body is emitted and checked.  Only the read of the row it
-            returns gets the identity fact `row.<id> == principal.<id>`, which is what
-            "this row is the caller" means; any other read/write is checked as is."""
+        Declared principal providers are trusted for opaque authentication internals.
+        Inspect their visible operations nevertheless: a provider can also fetch an
+        object named by the request or write an audit record."""
         if self.index is None:
             return
         line = self.fn.lineno
@@ -3104,12 +3902,16 @@ class _FunctionAnalyzer:
         ref = self.index.functions.get(qualified_dep)
         if ref is not None and ref.owner_class is not None:
             ref = None
+        trusted = bool(as_principal and self.policy and
+                       dep_name.split(".")[-1] in self.policy.principal_dependencies)
         declared = self._dependency_declaration(dep_name, qualified_dep, ref)
         if declared:
             self._assume(f"ignore:{declared}", f"dependency {declared} is declared data-irrelevant in the "
                                                f"policy (adapter.ignore_calls); its body was not analyzed")
             return  # explicitly declared data-irrelevant in the policy
         if ref is None:
+            if trusted:
+                return  # the explicit principal contract covers an external provider
             # FastAPI runs this code before the handler.  If we cannot read it we
             # cannot rule out object access, whatever the parameter is typed as.
             self._opaque(f"{dep_name}(...)",
@@ -3120,7 +3922,7 @@ class _FunctionAnalyzer:
         if not self.index.purity._decorators_ok(ref.module, ref.node, ref.owner_class):
             self._opaque(f"{qualified}(...)", "decorated_helper", line)
             return
-        if self.depth >= MAX_HELPER_DEPTH or qualified in self.call_stack:
+        if qualified in self.call_stack or self._depth_exhausted():
             self._opaque(f"{qualified}(...)", "recursion_or_depth_limit", line)
             return
         # A dependency's own sub-dependencies run too, and they are parameters, not calls
@@ -3142,18 +3944,26 @@ class _FunctionAnalyzer:
             index=self.index, module=ref.module, policy=self.policy,
             depth=self.depth + 1, call_stack=self.call_stack | {qualified}, helper_mode=True,
         )
+        child.principal_chain = self.principal_chain or as_principal
         child.owner_class = ref.owner_class
         if ref.owner_class:
             child.db_vars.update({"self.session", "self.db"})
         child._signature()
         child._analyze_body()
+        if child.depth_extended:
+            self._assume("depth:principal-chain",
+                         f"helpers below a principal dependency analyzed beyond depth {MAX_HELPER_DEPTH} "
+                         f"(up to {MAX_HELPER_DEPTH + PRINCIPAL_CHAIN_EXTRA_DEPTH})")
 
         bind_row = True
         if as_principal:
             bind_row = False
+            # Work the child's own principal dependency did (authenticating the caller)
+            # is not access the child performs on the caller's behalf.
             own_effects = [e for e in child.ep.effects
-                           if getattr(e, "_analysis_id", None) not in child._principal_effect_ids]
-            if own_effects and child.principal is not None:
+                           if getattr(e, "_analysis_id", None) not in child._principal_effect_ids
+                           and getattr(e, "_analysis_id", None) not in child._principal_dep_effect_ids]
+            if not trusted and own_effects and child.principal is not None:
                 # Beyond fetching its own caller it touches data on that caller's
                 # behalf: this is a resource loader, not the caller.
                 bind_row = True
@@ -3174,36 +3984,77 @@ class _FunctionAnalyzer:
             copied._analysis_id = self._next_effect_id
             self._next_effect_id += 1
             self.ep.effects.append(copied)
+            if as_principal:
+                self._principal_dep_effect_ids.add(copied._analysis_id)
             if child_id is not None:
                 id_map[child_id] = copied
-        for opaque in child.ep.opaque:
+        # Only an explicit policy declaration supplies the trust boundary for
+        # unresolved authentication internals. Keep all independently modeled
+        # operations above, even those that use a request parameter inside auth.
+        # A provider with other inputs may pass an attacker-chosen object to an
+        # opaque call. Even an explicit principal contract cannot scope that read.
+        trusted_internals = (trusted and all(p.source == "header" for p in child.ep.params.values())
+                             and not child.body_vars and not child.dependency_params
+                             and not child.principal_dependencies)
+        if trusted_internals and child.ep.opaque:
+            self._assume(f"ignore:principal-internals:{qualified}",
+                         f"policy trusts opaque authentication internals of {qualified}")
+        for opaque in ([] if trusted_internals else child.ep.opaque):
             self.ep.opaque.append(air.Opaque(
                 opaque.call, opaque.reason, line, opaque.may_block, opaque.may_have_effects,
                 opaque.target, opaque.origin, (*opaque.via, qualified)))
         for check in child.ep.unmodeled_checks:
             self.ep.unmodeled_checks.append(air.UnmodeledCheck(
-                check.expression, line, check.origin or f"{ref.file}:{check.line}"))
+                check.expression, line, check.origin or f"{ref.file}:{check.line}", oracle_target=check.oracle_target))
+        self.ep.uses_assumed_guard |= child.ep.uses_assumed_guard
         for key, reason in child.ep.assumptions.items():
             self._assume(key, reason)
 
+        id_attr = self.policy.id_attr if self.policy else "id"
+        identity = air.eq(air.fld(id_attr), air.principal(id_attr))
         if as_principal and not bind_row:
-            self._principal_effect_ids.update(e._analysis_id for e in id_map.values())
-            own_read = id_map.get(returned.get("effect_id")) if returned is not None else None
-            id_attr = self.policy.id_attr if self.policy else "id"
-            if (own_read is not None and own_read.kind == "read"
-                    and not self._selects_by_request_id(own_read.selector, id_attr)):
-                # "The row this dependency returns IS the caller" is what choosing it as
-                # the principal means, but nothing proves it: record it as an explicit,
-                # unreviewed assumption so the result is SAFE (assumed), never SAFE.
-                # A row picked by an id taken from the request is a lookup of somebody,
-                # not authentication of the caller: no identity fact for that.
-                own_read.guards.append(air.eq(air.fld(id_attr), air.principal(id_attr)))
-                own_read.assumed_from = (
-                    f"principal dependency {dep_name} (matched by name; assumed to return the caller)")
-                self._assume(f"principal-identity:{dep_name}",
-                             f"principal dependency {dep_name} was matched by name and is assumed to "
-                             f"return the caller (its returned row is taken to be the principal)")
+            if self.principal != var:
+                return
+            candidates = set()
+            own_read = id_map.get(returned["effect_id"]) if returned else None
+            # A merged returned row keeps only one path's effect id; unless the
+            # path-sensitive origin agrees that this single read is what every path
+            # returns, that id says nothing about the other paths.
+            single = (returned is not None and child.returned_origin is not None
+                      and child.returned_origin[0] == "caller"
+                      and child.returned_origin[1] == frozenset({returned["effect_id"]}))
+            if own_read is not None and own_read.kind == "read" and single:
+                verified_lookup = (getattr(own_read, "_credential_lookup_fn", None) == id(child.fn)
+                                   and child._returns_lookup_immediately(returned))
+                if verified_lookup or child._assumes_returned_identity(own_read.selector, id_attr, trusted,
+                                                                       getattr(own_read, "_key_origin", None)):
+                    candidates.add(returned["effect_id"])
+                    if not trusted:
+                        own_read.assumed_from = f"principal dependency {dep_name} (matched by name)"
+                        self._assume(f"principal-identity:{dep_name}",
+                                     f"{dep_name} matched by name and assumed to return the caller")
+
+            # A wrapper may reject the authenticated user (e.g. if inactive)
+            # before forwarding it. Every successful return must forward that
+            # same binding for its identity to reach the endpoint.
+            returns = [node for node in ast.walk(child.fn) if isinstance(node, ast.Return)]
+            if (child.principal and not child.principal_rebound and returns
+                    and all(isinstance(node.value, ast.Name) and node.value.id == child.principal
+                            for node in returns)):
+                candidates.update(child._principal_effect_ids)
+            candidates.update(self._caller_return_candidates(child, dep_name, id_map))
+            for child_id in candidates:
+                copied = id_map[child_id]
+                self._principal_effect_ids.add(copied._analysis_id)
+                if not self.helper_mode:
+                    copied.guards.append(identity)
             return
+
+        # A resource loader has its own authentication dependency. Its caller
+        # binding scopes that dependency's read even though the loader returns
+        # a resource row; the resource read still needs its own ownership check.
+        for child_id in child._principal_effect_ids:
+            id_map[child_id].guards.append(identity)
         if returned is not None:
             # Bind the returned row to ITS OWN read effect (via the child effect id),
             # not merely the first read of that model, or an unguarded sibling read of
@@ -3217,19 +4068,109 @@ class _FunctionAnalyzer:
             row["effect_id"] = getattr(copied_read, "_analysis_id", None)
             self.rows[var] = row
 
-    @staticmethod
-    def _selects_by_request_id(selector, id_attr: str) -> bool:
-        todo = [selector]
-        while todo:
-            node = todo.pop()
+    def _caller_return_candidates(self, child, dep_name, id_map) -> set:
+        """Path-sensitive caller identity of a principal dependency: every non-None,
+        non-raising return path of `child` hands back either a row read by a credential-
+        or configuration-keyed lookup (key never a request parameter), a DTO copy of one,
+        or the principal the child was itself given.  Then those reads, and the
+        child's own principal reads when it forwards its principal, fetched the caller."""
+        origin = child.returned_origin
+        if not prov.is_caller(origin):
+            return set()
+        eids = set(origin[1])
+        if origin[2]:
+            if not child._principal_effect_ids and not eids:
+                return set()
+            eids |= child._principal_effect_ids
+        reads = [id_map.get(eid) for eid in eids]
+        if any(e is None or e.kind != "read" for e in reads) or len({e.resource for e in reads}) > 1:
+            return set()
+        # Each read's key, resolved at this boundary, must be a credential or config
+        # value -- never a request parameter, never unknown (Risk note, step 1d).
+        if any(getattr(e, "_key_origin", None) not in (prov.CRED, prov.CONFIG) for e in reads):
+            return set()
+        if eids:
+            self._assume(f"principal-return:{dep_name}",
+                         f"every successful return of {dep_name} hands back a row fetched by a "
+                         f"credential- or configuration-keyed lookup (or the principal it was given); "
+                         f"those reads are taken to fetch the caller")
+        return eids
+
+    def _assumes_returned_identity(self, selector, id_attr, trusted, key_origin=None):
+        # A credential equality identifies the principal under the provider
+        # contract regardless of the request transport or database primary key.
+        if any(selector == air.eq(air.fld(field), air.param(param))
+               for field in CREDENTIAL_FIELDS for param in self.credential_params):
+            return True
+        if trusted:
+            return False
+        # The name-based assumption needs a known, non-request key: one derived from a
+        # credential or from server configuration.  An unresolved key (selector `true`)
+        # may be a request parameter the adapter could not express, and absorbing it
+        # would hide exactly the IDOR this tool looks for.
+        if key_origin not in (prov.CRED, prov.CONFIG):
+            return False
+
+        # Keep the pre-existing name-based assumption on the returned row,
+        # except when the request selects a resource by its identifier.
+        pending = [selector]
+        while pending:
+            node = pending.pop()
             if isinstance(node, dict):
-                pair = node.get("eq")
-                if pair and any(t.get("field") == id_attr for t in pair) and any("param" in t for t in pair):
-                    return True
-                todo.extend(node.values())
-            elif isinstance(node, (list, tuple)):
-                todo.extend(node)
-        return False
+                terms = node.get("eq", [])
+                fields = {term["field"] for term in terms if "field" in term}
+                params = {term["param"] for term in terms if "param" in term}
+                if params and any(f == id_attr or f.endswith("_id") or f in CREDENTIAL_FIELDS for f in fields):
+                    return False
+                pending.extend(node.values())
+            elif isinstance(node, list):
+                pending.extend(node)
+        return True
+
+    def _returns_lookup_immediately(self, row):
+        # A reassignment, mutation or alternate return between the lookup and
+        # the principal binding breaks the identity argument.
+        if len(self.returned_rows) != 1 or not isinstance(self.fn.body[-1], ast.Return):
+            return False
+        last = self.fn.body[-1]
+        if row["line"] == last.lineno:
+            return not isinstance(last.value, ast.Name)
+        if len(self.fn.body) < 2 or not isinstance(last.value, ast.Name):
+            return False
+        prev = self.fn.body[-2]
+        return (isinstance(prev, ast.Assign) and prev.lineno == row["line"] and len(prev.targets) == 1
+                and isinstance(prev.targets[0], ast.Name) and prev.targets[0].id == last.value.id)
+
+    def _is_credential_lookup(self, call, effect):
+        if not self.credential_params or effect.kind != "read" or not isinstance(call, ast.Call):
+            return False
+        if (isinstance(call.func, ast.Attribute) and call.func.attr == "get"
+                and _dotted(call.func.value) in self.db_vars and len(call.args) == 2 and not call.keywords):
+            entity, key_expr = call.args
+        elif self._direct_exec_first(call):
+            # exec(select(Entity).where(Entity.pk == key)).first() is a single-row
+            # read only when the filter targets the real scalar primary key.
+            spine = list(self._spine(call))
+            if len(spine) != 4:
+                return False
+            _, execute, where, select = spine
+            if (not self._sqlmodel_entity_select(select) or execute.keywords or len(execute.args) != 1
+                    or not isinstance(where.func, ast.Attribute) or where.func.attr != "where"
+                    or len(where.args) != 1 or where.keywords):
+                return False
+            predicate = where.args[0]
+            if not (isinstance(predicate, ast.Compare) and len(predicate.ops) == 1
+                    and isinstance(predicate.ops[0], ast.Eq) and isinstance(predicate.left, ast.Attribute)
+                    and self._model_of(predicate.left) == effect.resource):
+                return False
+            entity, key_expr = select.args[0], predicate.comparators[0]
+        else:
+            return False
+        if not isinstance(key_expr, ast.Name) or key_expr.id not in self.credential_params:
+            return False
+        key = self.index.purity.scalar_primary_key(self._pctx(), entity)
+        return (key in CREDENTIAL_FIELDS and effect.selector ==
+                air.eq(air.fld(key), air.param(key_expr.id)))
 
     # ---------- assumptions file: claims about one call ----------
     def _claim(self, call, kind):
@@ -3438,6 +4379,121 @@ class _FunctionAnalyzer:
                     selector, guards = bound[1], [bound[2]]
                 self._emit("execute", model, selector, guards, line)
 
+    def _callback_call(self, call, line):
+        if self.index is None or not call.args:
+            return False
+        purity, ctx = self.index.purity, self._pctx()
+        ident = purity.identity(ctx, call.func)
+        mode = None
+        if ident in {("ext", "asyncio.to_thread"), ("ext", "functools.partial")}:
+            mode = "callback"
+        elif ident == ("ext", "asyncio.create_task"):
+            mode = "awaitable"
+        elif isinstance(call.func, ast.Attribute):
+            recv = purity.etype(ctx, call.func.value)
+            mode = {("loop", "run_in_executor"): "executor_callback",
+                    ("loop", "run_until_complete"): "awaitable",
+                    ("loop", "create_task"): "awaitable",
+                    ("executor", "submit"): "callback"}.get(
+                        (recv[1], call.func.attr)) if recv and recv[0] == "scheduler" else None
+        if mode is None:
+            return False
+        if mode == "awaitable":
+            # The ordinary expression walk analyzes the coroutine-producing
+            # call. An unrelated awaitable or a custom dispatcher stays opaque.
+            arg = call.args[0]
+            if isinstance(arg, ast.Name):
+                items = ctx.bindings.get(arg.id, [])
+                if len(items) == 1 and items[0][0] == "assign":
+                    arg = items[0][1][0]
+            if not isinstance(arg, ast.Call) or not purity._kw_guard(ctx, call):
+                return False
+            ref, _ = self._strict_ref(arg)
+            return ref is not None and isinstance(ref.node, ast.AsyncFunctionDef)
+        pos = int(mode == "executor_callback")
+        if len(call.args) <= pos:
+            return False
+        if pos and not (isinstance(call.args[0], ast.Constant) and call.args[0].value is None):
+            if purity.etype(ctx, call.args[0]) != ("scheduler", "executor"):
+                return False
+        callback = ast.copy_location(ast.Call(func=call.args[pos], args=call.args[pos + 1:],
+                                              keywords=call.keywords), call)
+        ref, method = self._strict_ref(callback)
+        if ref is None or not purity._decorators_ok(ref.module, ref.node, ref.owner_class):
+            return False
+        # partial construction conservatively includes eventual invocation.
+        # Scheduled callbacks never establish caller continuation guards.
+        self._analyze_repo_helper(ref, "_ret", callback, line, method, propagate_guards=False)
+        return True
+
+    def _registry_call(self, call, line, var="_ret"):
+        if self.index is None or not (self.index.registry.maps or self.index.registry.bindings):
+            return False
+        registry, purity, ctx = self.index.registry, self.index.purity, self._pctx()
+        result = registry.lookup(ctx, call)
+        dispatch = False
+        if result is None and isinstance(call.func, ast.Attribute):
+            result = registry.receiver(ctx, call.func.value)
+            dispatch = True
+        if result is None:
+            return False
+        key, classes, binding, simple, init = result
+        if not (binding and init):
+            init = None
+        if not dispatch and not simple and init is None:
+            return False  # preserve initialization effects in a complex locator body
+        targets = {}
+        for cls in classes:
+            if simple:
+                ok, deps = purity._scoped(lambda: purity.class_ctor_free(cls))
+                if not ok or not registry._ordinary_construction(cls):
+                    return False
+                self._assume_declared(deps)
+            if dispatch:
+                defs = purity._method_defs(cls, call.func.attr, exact=bool(binding))
+                if not defs:
+                    return False
+                for module, node, owner in defs:
+                    if node.decorator_list:
+                        return False
+                    q = f"{module}.{owner}.{node.name}"
+                    targets[q] = self.index.functions[q]
+        label = f"registry:{key} -> {{{', '.join(classes)}}}"
+        if binding:
+            if dispatch and not simple and isinstance(call.func.value, ast.Call):
+                if init is None:
+                    self._expr_effects(call.func.value, line)
+                else:
+                    # Only the locator chain is discharged; its arguments still run.
+                    receiver = call.func.value
+                    for value in [*receiver.args, *(kw.value for kw in receiver.keywords)]:
+                        if isinstance(value, (ast.Call, ast.Await)):
+                            self._expr_effects(value, line)
+            self._assume(*binding)
+            if init is not None:
+                # binding-init: startup stored this instance in the map the locator
+                # returns from, so at request time the chain below is a map lookup.
+                # Its factory registration, lazy creation and service initialization
+                # are startup effects and are deliberately not attributed to this
+                # request.  The `binding:` premise above keeps the verdict assumed.
+                chain = " -> ".join((*init.chain, init.locator))
+                self._assume(f"binding-init:{key}",
+                             f"startup snapshot observed {classes[0]} already initialized under "
+                             f"{key!r} in the map {init.locator} returns from; {chain} is modeled "
+                             f"as returning that instance, with registration and creation "
+                             f"treated as startup effects")
+                for note in init.pruned:
+                    self._assume_note(f"binding-init:{key}", note)
+        else:
+            self._assume(label, "Static service registry bindings: " + label)
+        for ref in targets.values():
+            # Alternatives all contribute effects. No candidate-specific return
+            # binding or successful authorization check holds across the union;
+            # a single dispatch target's returned row is that call's result.
+            self._analyze_repo_helper(ref, var if len(targets) == 1 else "_ret", call, line, True,
+                                      propagate_guards=False)
+        return True
+
     def _helper(self, var, call, line, *, statement=False):
         """Classify one call that is not a recognised query.  Every exit either models
         the call, proves it effect-free, or records an effect-capable opaque."""
@@ -3448,6 +4504,8 @@ class _FunctionAnalyzer:
         for value in [*call.args, *(kw.value for kw in call.keywords)]:
             if isinstance(value, (ast.Call, ast.Await)):
                 self._expr_effects(value, line)
+        if self._registry_call(call, line, var) or self._callback_call(call, line):
+            return
         declared, refused = self._declaration(call)
         if declared and not refused:
             self._assume(f"ignore:{declared}", f"call {declared} is declared data-irrelevant in the "
@@ -3520,8 +4578,25 @@ class _FunctionAnalyzer:
                 return
             # Inline the identified helper.  The child analyzer is total itself, so
             # whatever it could not model comes back as opaque.
-            return self._analyze_repo_helper(ref, var, call, line, bound_method)
+            # A nested expression may short-circuit, a context manager may suppress a
+            # denial, and constructing a coroutine does not execute its body.
+            propagate = (not self.inside_with and (statement or var != "_ret")
+                         and (id(call) in self._awaited_calls) == isinstance(ref.node, ast.AsyncFunctionDef))
+            return self._analyze_repo_helper(ref, var, call, line, bound_method,
+                                             propagate_guards=propagate)
         if free:
+            if (ref is not None and var != "_ret" and not self._depth_exhausted()
+                    and self.index.purity._decorators_ok(ref.module, ref.node, ref.owner_class)
+                    and any(isinstance(v, ast.Name) and v.id == self.principal and not self.principal_rebound
+                            for v in [*call.args, *(kw.value for kw in call.keywords)])):
+                # An effect-free helper handed the principal (`svc.check_active(user)`):
+                # only what it returns matters, e.g. that it forwards that principal.
+                qualified = ".".join(x for x in (ref.module, ref.owner_class, ref.node.name) if x)
+                if qualified not in self.call_stack:
+                    analysis, bound = self._helper_analysis(ref, call, bound_method)
+                    mapped = self._map_origin(analysis.returned_origin, bound, {})
+                    if mapped is not None and mapped != prov.NONE:
+                        self.origins[var] = mapped
             return  # proven unable to read or write a modeled table
         self._opaque(f"{display_name}(...)", "source_unavailable", line, node=call)
 
@@ -3598,13 +4673,15 @@ class _FunctionAnalyzer:
     def _record_executed_query(self, call, query, line):
         self._mark_spine(call)
         if not query.effect_emitted:
-            return self._emit(query.terminal or "read", query.model, air.and_(*query.conds),
-                              list(self.global_guards), line)
+            effect = self._emit(query.terminal or "read", query.model, air.and_(*query.conds),
+                                list(self.global_guards), line)
+            effect._key_origin = prov.combine_keys(query.key_origins)
+            return effect
 
     def _emit(self, kind, model, selector, guards, line, assumed_from=None):
         if kind in ("update", "delete"):
             # A row can predate a global check that dominates this write.
-            guards = [*guards, *(pred for pred in self.void_global_guards if pred not in guards)]
+            guards = [*guards, *(pred for pred in self.write_path_guards if pred not in guards)]
         effect = air.Effect(
             kind, model, selector, guards, line,
             assumed_from or self.global_assumed_from,

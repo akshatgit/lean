@@ -21,7 +21,11 @@ Pred = Any  # bool | dict
 # (rows-touched ⊆ rows-allowed), so a new verb here + in the core's parseKind is a sound
 # extension. `execute` is the first non-CRUD verb (e.g. running a private flow).
 KINDS = ("read", "update", "delete", "create", "execute")
-PARAM_SOURCES = ("path", "query", "body", "header", "cookie")
+PARAM_SOURCES = ("path", "query", "body", "header", "cookie", "config")
+# A `config` param names a server-configuration value (a field of a settings object).
+# Lean quantifies over it like any param; it is NOT attacker controlled, and a policy
+# may allow rows keyed by it (`config_keyed`) under a recorded operator assumption.
+CONFIG_PREFIX = "config:"
 PARAM_TYPES = ("uuid", "int", "str", "bool", "other")
 PRINCIPAL_VIA = ("dependency", "middleware", "external", "none")
 OPAQUE_REASONS = ("source_unavailable", "dynamic_call", "unsupported_pattern", "raw_sql")
@@ -29,6 +33,33 @@ OPAQUE_REASONS = ("source_unavailable", "dynamic_call", "unsupported_pattern", "
 
 def param(name: str) -> Term:
     return {"param": name}
+
+
+def config_param(qualified: str) -> Term:
+    return {"param": CONFIG_PREFIX + qualified}
+
+
+def is_config_term(t) -> bool:
+    return isinstance(t, dict) and isinstance(t.get("param"), str) and t["param"].startswith(CONFIG_PREFIX)
+
+
+def config_atoms(pred) -> list:
+    """Every `eq(field F, config:K)` atom (either orientation) anywhere in pred."""
+    out, todo = [], [pred]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, dict):
+            if "eq" in node:
+                a, b = node["eq"]
+                if is_config_term(b) and isinstance(a, dict) and "field" in a:
+                    out.append(eq({"field": a["field"]}, {"param": b["param"]}))
+                elif is_config_term(a) and isinstance(b, dict) and "field" in b:
+                    out.append(eq({"field": b["field"]}, {"param": a["param"]}))
+            else:
+                todo.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            todo.extend(node)
+    return out
 
 
 def principal(attr: str) -> Term:
@@ -76,7 +107,7 @@ def or_(*ps: Pred) -> Pred:
 def show_term(t: Term) -> str:
     (k, v), = t.items()
     if k == "param":
-        return f"param.{v}"
+        return v if v.startswith(CONFIG_PREFIX) else f"param.{v}"
     if k == "principal":
         return f"principal.{v}"
     if k == "field":
@@ -167,6 +198,8 @@ class UnmodeledCheck:
     origin: str | None = field(default=None, compare=False)
     helper_site: tuple | None = field(default=None, compare=False)
 
+    oracle_target: str | None = None
+
     def to_json(self) -> dict:
         return {"expression": self.expression, "line": self.line}
 
@@ -189,6 +222,8 @@ class Endpoint:
     # clean green only if it is empty.
     assumptions: dict = field(default_factory=dict)
     helper_sites: set = field(default_factory=set, compare=False)
+
+    uses_assumed_guard: bool = False
 
     @property
     def key(self) -> str:

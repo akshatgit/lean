@@ -19,10 +19,25 @@ Rule expressions:
     owner(FIELD)            row.FIELD == principal.<id attr>
     member(FIELD)           the caller is in relation `member` with row.FIELD
     member(REL, FIELD)      the caller is in named relation REL with row.FIELD
+    member(REL, "obj")      the caller is in named relation REL with a constant object
+    principal.ATTR          the principal attribute equals true
     FIELD == 'const'        row.FIELD equals a constant
     FIELD == principal.X    row.FIELD equals a principal attribute
     true | false, and, or, parentheses
 A missing kind means deny.
+
+Config-keyed rows (principal-independent):
+
+      User:
+        read: owner(id)
+        config_keyed: [read]   # a read whose selector pins a column to a server
+                               # configuration value (e.g. username == the
+                               # configured SUPERUSER) is allowed for anyone
+
+`config_keyed` extends the kind's allow-predicate with `row.F == config:K` for every
+config atom the adapter extracted for that resource and kind.  It rests on the recorded
+assumption that configuration values are operator-controlled, so such a proof is never
+clean SAFE.
 """
 from __future__ import annotations
 
@@ -52,13 +67,20 @@ class Policy:
     superuser_types: set[str] = field(default_factory=set)
     helper_guards: dict[str, air.Pred] = field(default_factory=dict)
     ignored_calls: set[str] = field(default_factory=set)
+    # resource -> kinds whose rows may be selected by a server-configuration key
+    config_keyed: dict[str, set[str]] = field(default_factory=dict)
     metadata: dict[str, str] = field(default_factory=dict)
+
+    orm_session_only: bool = False
 
     def to_json(self) -> list:
         return [{"resource": r, "kind": k, "allow": p} for (r, k), p in self.rules.items()]
 
+    def allows_config_keyed(self, resource: str, kind: str) -> bool:
+        return kind in self.config_keyed.get(resource, ())
+
     def is_confirmed(self, resource: str) -> bool:
-        return self.confirmed.get(resource, False)
+        return "generated_by" not in self.metadata and self.confirmed.get(resource, False)
 
     def rule(self, resource: str, kind: str):
         return self.rules.get((resource, kind), False)
@@ -117,15 +139,18 @@ class _Parser:
             if tok == "member" and self.peek() == ",":
                 self.take(",")
                 relation, f = f, self.take()
-                if not all(name.isidentifier() for name in (relation, f)):
-                    raise PolicyError("member expects a relation name and a field name")
+                if not relation.isidentifier() or not (f.isidentifier() or f[0] in "'\""):
+                    raise PolicyError("member expects a relation name and a field name or quoted object")
             self.take(")")
             if tok == "is_null":
                 return air.eq(air.fld(f), air.const(None))
             if tok == "owner":
                 return air.eq(air.fld(f), air.principal(self.id_attr))
-            return air.member(relation, air.principal(self.id_attr), air.fld(f))
+            obj = air.const(f[1:-1]) if f[0] in "'\"" else air.fld(f)
+            return air.member(relation, air.principal(self.id_attr), obj)
         lhs = self.term(tok, side="lhs")
+        if tok.startswith("principal.") and self.peek() != "==" and tok[10:].isidentifier():
+            return air.eq(lhs, air.const(True))
         self.take("==")
         rhs = self.term(self.take(), side="rhs")
         return air.eq(lhs, rhs)
@@ -159,7 +184,10 @@ def parse_rule(text, id_attr: str = "id"):
 
 
 def load_policy(path: str | Path) -> Policy:
-    data = yaml.safe_load(Path(path).read_text()) or {}
+    return parse_policy(yaml.safe_load(Path(path).read_text()) or {})
+
+
+def parse_policy(data: dict) -> Policy:
     pr = data.get("principal", {}) or {}
     id_attr = str(pr.get("id", "current_user.id")).split(".")[-1]
     bypass = pr.get("bypass")
@@ -179,9 +207,17 @@ def load_policy(path: str | Path) -> Policy:
     for name, rule in (data.get("helpers") or {}).items():
         pol.helper_guards[str(name)] = parse_rule(rule, id_attr)
     adapter_config = data.get("adapter") or {}
+    pol.orm_session_only = adapter_config.get("orm_session_only") is True
     pol.ignored_calls = {str(x) for x in (adapter_config.get("ignore_calls") or [])}
     for res, rules in (data.get("resources") or {}).items():
         pol.confirmed[res] = bool(rules.get("confirmed", False))
+        keyed = rules.get("config_keyed")
+        if keyed is not None:
+            kinds = [keyed] if isinstance(keyed, str) else keyed
+            if not isinstance(kinds, list) or any(k not in air.KINDS for k in kinds):
+                raise PolicyError(f"{res}.config_keyed must list kinds from {air.KINDS}")
+            if kinds:
+                pol.config_keyed[res] = set(kinds)
         for kind in air.KINDS:
             if kind not in rules:
                 continue

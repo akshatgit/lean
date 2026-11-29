@@ -13,6 +13,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import air
 from .air import Endpoint
 from .policy import Policy
 
@@ -55,6 +56,36 @@ class EndpointResult:
     verdict: str = "safe"
 
 
+CONFIG_ASSUMPTION = ("{key} is server configuration (a settings field), assumed operator-controlled "
+                     "and not request input; the policy allows {res}.{kind} rows keyed by it (config_keyed)")
+
+
+def _config_keyed_rules(endpoints: list, policy: Policy) -> list:
+    """The policy rules sent to Lean.  A config_keyed (resource, kind) also allows every
+    row pinned to a configuration value that some effect of that kind selects by.  The
+    extension is a plain disjunct `row.F == config:K`, so Lean still decides
+    rows-touched ⊆ rows-allowed; the trust is that K is not attacker-chosen."""
+    rules = policy.to_json()
+    if not policy.config_keyed:
+        return rules
+    extra: dict[tuple, list] = {}
+    for ep in endpoints:
+        for e in ep.effects:
+            if not policy.allows_config_keyed(e.resource, e.kind):
+                continue
+            for atom in air.config_atoms(e.selector):
+                atoms = extra.setdefault((e.resource, e.kind), [])
+                if atom not in atoms:
+                    atoms.append(atom)
+    for rule in rules:
+        atoms = extra.pop((rule["resource"], rule["kind"]), None)
+        if atoms:
+            rule["allow"] = air.or_(rule["allow"], *atoms)
+    for (res, kind), atoms in extra.items():
+        rules.append({"resource": res, "kind": kind, "allow": air.or_(*atoms)})
+    return rules
+
+
 def check_endpoints(endpoints: list, policy: Policy) -> list:
     effects_json = []
     for i, ep in enumerate(endpoints):
@@ -64,7 +95,7 @@ def check_endpoints(endpoints: list, policy: Policy) -> list:
     verdicts = {}
     if effects_json:
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump({"policy": policy.to_json(), "effects": effects_json}, f)
+            json.dump({"policy": _config_keyed_rules(endpoints, policy), "effects": effects_json}, f)
             path = f.name
         try:
             out = subprocess.run([core_binary(), path], capture_output=True, text=True, check=True)
@@ -92,10 +123,21 @@ def check_endpoints(endpoints: list, policy: Policy) -> list:
         # violation that survives them needs no demotion.
         suppressions = sorted(key for key in res.provenance
                               if key.startswith(("ignore:", "declared-free:", "assume:")))
+        profile_assumptions = [key for key in res.provenance
+                               if key.startswith(("binding:", "type:pyright"))]
+        suppressions.extend(profile_assumptions)
         for j, e in enumerate(ep.effects):
             r = verdicts[f"{i}:{j}"]
             verdict = r["verdict"]
-            if verdict == "safe" and e.assumed_from and e.assumed_from.startswith("helper-guard:"):
+            config_keys = sorted({atom["eq"][1]["param"] for atom in air.config_atoms(e.selector)})
+            if config_keys and policy.allows_config_keyed(e.resource, e.kind):
+                for key in config_keys:
+                    res.provenance[f"config-keyed:{key[len(air.CONFIG_PREFIX):]}"] = CONFIG_ASSUMPTION.format(
+                        key=key, res=e.resource, kind=e.kind)
+                if verdict == "safe":
+                    verdict = "safe_assumed"
+            if verdict == "safe" and ("generated_by" in policy.metadata or profile_assumptions or ep.uses_assumed_guard or
+                                      (e.assumed_from and e.assumed_from.startswith("helper-guard:"))):
                 verdict = "safe_assumed"
             blockers = []
             if verdict == "violation":
@@ -116,6 +158,9 @@ def check_endpoints(endpoints: list, policy: Policy) -> list:
                 # Likewise a counterexample over a model from which a call was removed
                 # by declaration is a lead, not a finding.
                 blockers.extend(f"rests on assumption {key}" for key in suppressions)
+                # A witness assigns the configuration value freely; the operator picks
+                # it, not the attacker.
+                blockers.extend(f"selector keyed by server configuration {key}" for key in config_keys)
                 blockers = sorted(set(blockers))
                 if blockers:
                     verdict = "possible_violation"
