@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -74,7 +75,40 @@ def callable_name(obj):
     return f"{obj.__module__}.{obj.__qualname__}"
 
 
-def collect(repo, seeds):
+_SENSITIVE_FIELD = re.compile(
+    r"secret|key|token|password|passwd|pwd|cred|auth_header|dsn|url|uri|private|cert|salt|hash|cookie|jwt|fernet",
+    re.IGNORECASE,
+)
+
+
+def settings_values(obj):
+    cls = type(obj)
+    if not any(base.__module__ in {"pydantic_settings.main", "pydantic.env_settings", "pydantic.v1.env_settings"}
+               and base is vars(sys.modules[base.__module__]).get("BaseSettings")
+               for base in cls.__mro__ if base.__module__ in sys.modules):
+        return {}
+    declared = getattr(cls, "model_fields", None)
+    if declared is None:
+        declared = getattr(cls, "__fields__", {})
+    values = {}
+    for name in declared:
+        if _SENSITIVE_FIELD.search(name):
+            continue
+        value = vars(obj).get(name)
+        if isinstance(value, Enum):
+            value = value.value
+            if type(value) not in (bool, int, str) or len(str(value)) > 32:
+                continue
+            if isinstance(value, str) and "://" in value:
+                continue
+        elif type(value) is not bool:
+            continue
+        values[f"{cls.__module__}.{cls.__qualname__}.{name}"] = (
+            str(value).lower() if isinstance(value, bool) else str(value))
+    return values
+
+
+def collect(repo, seeds, config_values=None):
     """Inspect stored values without executing registry lookups or constructors."""
     import types
     modules = []
@@ -85,6 +119,7 @@ def collect(repo, seeds):
     pending = [(m.__name__, vars(m), None) for m in modules]
     pending.extend(("entrypoint", x, None) for x in seeds)
     seen, rows, overrides = set(), [], {}
+    conflicts = set()
     while pending:
         name, obj, owner = pending.pop()
         if isinstance(obj, dict):
@@ -115,6 +150,14 @@ def collect(repo, seeds):
         if isinstance(obj, (tuple, list, set, frozenset)):
             pending.extend((name, x, None) for x in obj)
             continue
+        if config_values is not None:
+            for key, value in settings_values(obj).items():
+                if key in config_values and config_values[key] != value:
+                    conflicts.add(key)
+                if key not in conflicts:
+                    config_values[key] = value
+                else:
+                    config_values.pop(key, None)
         fields = getattr(obj, "__dict__", {})
         if "dependency_overrides" in fields and isinstance(fields["dependency_overrides"], dict):
             overrides.setdefault(name, []).extend(
@@ -202,17 +245,18 @@ async def worker(config):
         target = target()
     if inspect.isawaitable(target):
         target = await target
+    config_values = {}
     if hasattr(target, "router") and hasattr(target.router, "lifespan_context"):
         async with target.router.lifespan_context(target):
-            rows, overrides = collect(repo, [target])
+            rows, overrides = collect(repo, [target], config_values)
     else:
-        rows, overrides = collect(repo, [target])
+        rows, overrides = collect(repo, [target], config_values)
     for file in list(settings):
         try:
             settings[file] = digest(Path(file).read_bytes())
         except OSError:
             pass
-    result = dict(settings_sha256=settings, schema=1, profile=config["profile"], entrypoint=config["entry"],
+    result = dict(config_values=config_values, settings_sha256=settings, schema=1, profile=config["profile"], entrypoint=config["entry"],
                   timestamp=datetime.now(timezone.utc).isoformat(), python=platform.python_version(),
                   dependencies={d.metadata["Name"]: d.version for d in importlib.metadata.distributions()},
                   db_stack_symbols=sorted(db_stack_symbols), env_sha256=reads, dependency_overrides=overrides, registries=rows)

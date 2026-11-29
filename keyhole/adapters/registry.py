@@ -974,6 +974,12 @@ def snapshot_locators(repo, registries):
     return out
 
 
+class Bindings(dict):
+    def __init__(self, config_values):
+        super().__init__()
+        self.config_values = config_values
+
+
 def load_bindings(index, path):
     import yaml
     from ..snapshot import digest
@@ -981,6 +987,11 @@ def load_bindings(index, path):
     data = yaml.safe_load(Path(path).read_text())
     if data["schema"] != 1:
         raise ValueError("unsupported bindings schema")
+    values = data.get("config_values", {})
+    if not isinstance(values, dict) or not all(isinstance(k, str) and type(v) in (str, bool)
+                                                for k, v in values.items()):
+        raise ValueError("config_values must map names to strings or booleans")
+    bindings = Bindings(values)
     symbols = data.get("db_stack_symbols", [])
     if not isinstance(symbols, list) or not all(isinstance(name, str) for name in symbols):
         raise ValueError("db_stack_symbols must be a list of qualified names")
@@ -1008,15 +1019,15 @@ def load_bindings(index, path):
                 if len(ctx.bindings.get(shape[3], ())) == 1:
                     index.registry.guarded_forward[name] = (ref, *shape)
     choices = defaultdict(set)
-    if any(data["dependency_overrides"].values()):
-        return {}
+    if any(data.get("dependency_overrides", {}).values()):
+        return bindings
     hashes = {}
     def valid(module, record):
         src = index.modules[module][0]
         if src not in hashes:
             hashes[src] = digest(src.read_bytes())
         return str(src.relative_to(index.repo)) == record["file"] and hashes[src] == record["sha256"]
-    for row in data["locators"]:
+    for row in data.get("locators", []):
         bound = row["bound"]
         cls = bound["name"]
         ref = index.functions.get(row["locator"])
@@ -1027,5 +1038,6 @@ def load_bindings(index, path):
                                f"{row['sha256']}:{bound['sha256']}", row.get("initialized") is True))
         else:
             choices[slot].add(None)
-    return {slot: next(iter(values)) for slot, values in choices.items()
-            if len(values) == 1 and None not in values}
+    bindings.update({slot: next(iter(values)) for slot, values in choices.items()
+                     if len(values) == 1 and None not in values})
+    return bindings

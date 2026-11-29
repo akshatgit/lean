@@ -21,6 +21,7 @@ def parseTerm (j : Json) : Except String Keyhole.Term := do
   if let .ok v := j.getObjValAs? String "param" then return .param v
   if let .ok v := j.getObjValAs? String "principal" then return .principal v
   if let .ok v := j.getObjValAs? String "field" then return .field v
+  if let .ok v := j.getObjValAs? String "config" then return .config v
   -- Reserve a value for null while preserving strings even in the reserved namespace.
   if let .ok v := j.getObjValAs? String "const" then
     return .const (if v.startsWith "n:" then "n:" ++ v else v)
@@ -62,13 +63,32 @@ def parseRule (j : Json) : Except String Rule := do
            kind := ← parseKind (← j.getObjValAs? String "kind"),
            allow := ← parsePred (← j.getObjVal? "allow") }
 
-def parseEffect (j : Json) : Except String (String × Effect) := do
+def parseFact (j : Json) : Except String Fact := do
+  return { ante := ← parsePred (← j.getObjVal? "when"),
+           concl := ← parsePred (← j.getObjVal? "then") }
+
+def parseWorld (j : Json) : Except String World := do
+  let obj ← j.getObj?
+  obj.toList.mapM fun (k, v) => do
+    match v with
+    | .bool b => return (k, toString b)
+    | .null => return (k, "n:")
+    | .str s => return (k, if s.startsWith "n:" then "n:" ++ s else s)
+    | _ => throw "world values must be strings, booleans or null"
+
+def parseEffect (j : Json) : Except String (String × World × Effect) := do
   let id ← j.getObjValAs? String "id"
   let guards ← (← j.getObjValAs? (Array Json) "guards").toList.mapM parsePred
-  return (id, { kind := ← parseKind (← j.getObjValAs? String "kind"),
-                resource := ← j.getObjValAs? String "resource",
-                selector := ← parsePred (← j.getObjVal? "selector"),
-                guards := guards })
+  let facts ← match j.getObjVal? "facts" with
+    | .ok value => do (← value.getArr?).toList.mapM parseFact
+    | .error _ => pure []
+  let world ← match j.getObjVal? "world" with
+    | .ok w => parseWorld w
+    | .error _ => pure []
+  return (id, world, { kind := ← parseKind (← j.getObjValAs? String "kind"),
+                       resource := ← j.getObjValAs? String "resource",
+                       selector := ← parsePred (← j.getObjVal? "selector"),
+                       guards := guards, facts := facts })
 
 def valueJson (v : String) : Json :=
   if v == "n:" then Json.null
@@ -79,6 +99,7 @@ def termJson : Keyhole.Term → Json
   | .param n => Json.mkObj [("param", n)]
   | .principal a => Json.mkObj [("principal", a)]
   | .field f => Json.mkObj [("field", f)]
+  | .config n => Json.mkObj [("config", n)]
   | .const v => Json.mkObj [("const", valueJson v)]
 
 def verdictJson (id : String) : Verdict → Json
@@ -96,7 +117,12 @@ def run (input : String) : Except String Json := do
   let j ← Json.parse input
   let pol ← (← j.getObjValAs? (Array Json) "policy").toList.mapM parseRule
   let effs ← (← j.getObjValAs? (Array Json) "effects").toList.mapM parseEffect
-  let results := effs.map fun (id, e) => verdictJson id (check e pol)
+  let defaults ← match j.getObjVal? "world" with
+    | .ok w => parseWorld w
+    | .error _ => pure []
+  let results := effs.map fun (id, w, e) =>
+    let world := w ++ defaults.filter (fun kv => !(w.any (fun p => p.1 == kv.1)))
+    verdictJson id (checkIn world e pol)
   return Json.mkObj [("results", Json.arr results.toArray)]
 
 def main (args : List String) : IO UInt32 := do

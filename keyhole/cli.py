@@ -19,7 +19,7 @@ import yaml
 
 from . import adapters, air, report, worklist
 from .assumptions import AssumptionError, load_assumptions, write_review
-from .checker import check_endpoints
+from .checker import check_endpoints, effect_flags, resolve_world
 from .policy import load_policy
 from .summaries import load_summaries
 
@@ -78,7 +78,18 @@ def cmd_scan(args) -> int:
             if occurrences[name] > 1:
                 name = f"{name}--{occurrences[name]}"
             (d / f"{name}.json").write_text(json.dumps(ep.to_json(), indent=2))
-    results = check_endpoints(endpoints, policy)
+    world = {}
+    if getattr(args, "bindings", None):
+        world.update(args._adapter.last_index.registry.bindings.config_values)
+    overrides = {}
+    for item in getattr(args, "world", ()):
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise SystemExit("--world expects KEY=VALUE")
+        overrides[key] = value
+    names = {n for ep in endpoints for e in ep.effects for n in effect_flags(e)}
+    world = {**resolve_world(world, names), **resolve_world(overrides, names)}
+    results = check_endpoints(endpoints, policy, world=world)
     if args.format == "json":
         text = report.json_report(results)
     elif args.format == "sarif":
@@ -303,6 +314,7 @@ def main(argv=None) -> int:
             sp.add_argument("--out")
             sp.add_argument("--pyright-python", metavar="PATH", help="target interpreter for Pyright imports")
             sp.add_argument("--certs", metavar="DIR")
+            sp.add_argument("--world", action="append", default=[], metavar="KEY=VALUE")
             sp.add_argument("--bindings", metavar="FILE")
             sp.add_argument("--pyright", nargs="?", const="basedpyright", metavar="EXECUTABLE")
             sp.add_argument("--air-dir", help="write each endpoint's AIR JSON here")

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import air
-from .guard_summaries import GuardSummary, _predicate
+from .guard_summaries import GuardSummary, _predicate, when_atoms
 
 
 @dataclass(frozen=True)
@@ -95,12 +95,25 @@ def _evidence(repo, ref, doc):
     return cited
 
 
+def checked_when(index, when):
+    from .adapters.provenance import ConfigIndex
+    cfg = getattr(index, "_config_index", None)
+    if cfg is None:
+        cfg = index._config_index = ConfigIndex(index)
+    for name, _ in when_atoms(when):
+        cls, _, leaf = name.rpartition(".")
+        if not cfg.declared_field(cls, leaf) or not cfg.boolean(name):
+            raise _Objection("G5: when-precondition may only reference verified server configuration flags")
+    return cfg
+
+
 class _Compiler:
     def __init__(self, index, module, owner, fn, mode, terms, cited, claimed, premises, depth=0):
         self.index, self.module, self.fn = index, module, fn
         self.ctx = index.purity.ctx_for(module, fn, owner)
         self.mode, self.terms, self.cited = mode, terms, cited
         self.claimed, self.premises, self.depth = claimed, premises, depth
+        self.config = None
         self.success = []
         self.steps = 0
         mctx = index.purity.module_ctx(module)
@@ -117,6 +130,10 @@ class _Compiler:
             return air.const(e.value)
         if isinstance(e, ast.Name):
             return self.terms.get(e.id)
+        if self.config is not None and isinstance(e, ast.Attribute):
+            name = self.config.field_name(self.ctx, e, set(self.terms))
+            if name and self.config.boolean(name):
+                return air.config(name)
         if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
             base = self.terms.get(e.value.id)
             if base and "arg" in base:
@@ -148,6 +165,20 @@ class _Compiler:
         if isinstance(e, ast.BoolOp):
             combine = air.and_ if isinstance(e.op, ast.And) == truth else air.or_
             return combine(*(self.condition(v, truth, aliases) for v in e.values))
+        if (self.config is not None and isinstance(e, ast.Compare) and len(e.ops) == 1
+                and isinstance(e.ops[0], (ast.Is, ast.IsNot, ast.Eq, ast.NotEq))):
+            for operand, literal in ((e.left, e.comparators[0]), (e.comparators[0], e.left)):
+                if isinstance(literal, ast.Constant) and type(literal.value) is bool:
+                    polarity = literal.value == (truth != isinstance(e.ops[0], (ast.IsNot, ast.NotEq)))
+                    if isinstance(operand, ast.Name) and operand.id in aliases:
+                        definitions = self.ctx.bindings.get(operand.id, ())
+                        if len(definitions) == 1 and definitions[0][0] == "assign":
+                            assigned = definitions[0][1][0]
+                            if air.is_config_term(self.term(assigned)):
+                                return aliases[operand.id][not polarity]
+                    term = self.term(operand)
+                    if air.is_config_term(term):
+                        return air.eq(term, air.const(polarity))
         if isinstance(e, ast.Compare) and len(e.ops) == 1 and (
                 (truth and isinstance(e.ops[0], ast.Eq)) or (not truth and isinstance(e.ops[0], ast.NotEq))):
             left, right = e.left, e.comparators[0]
@@ -168,6 +199,8 @@ class _Compiler:
         if isinstance(e, (ast.Await, ast.Call)):
             return self.call(e, "bool") if truth else True
         term = self.term(e)
+        if air.is_config_term(term):
+            return air.eq(term, air.const(truth))
         if truth and term and "const" not in term:
             return air.eq(term, air.const(True))
         return True
@@ -284,6 +317,12 @@ class _Compiler:
                 if isinstance(stmt, ast.If):
                     for truth, arm in ((True, stmt.body), (False, stmt.orelse)):
                         edge = self.condition(stmt.test, truth, aliases) if cited else True
+                        if not cited and self.config is not None and not any(
+                                isinstance(n, (ast.Call, ast.Await)) for n in ast.walk(stmt.test)):
+                            candidate = self.condition(stmt.test, truth, aliases)
+                            if all("eq" in a and any(air.is_config_term(t) for t in a["eq"])
+                                   for a in _atoms(candidate)) and air.config_flags_in_pred(candidate):
+                                edge = candidate
                         path = air.and_(fact, edge)
                         if path is not False:
                             live.extend(self.block(arm, [(path, aliases)]))
@@ -381,8 +420,19 @@ def verify_helper_guard(repo, index, ref, doc):
                 raise _Objection("G2: unbindable helper signature or mode")
             compiler = _Compiler(index, mod, cls, target, doc["mode"], {a: {"arg": a} for a in args},
                                  cited if target is fn else None, claimed, premises)
+            when = doc.get("when")
+            goal = claimed
+            if when is not None:
+                try:
+                    compiler.config = checked_when(index, when)
+                except ValueError as exc:
+                    raise _Objection(str(exc)) from exc
+                goal = air.or_(claimed, *(air.eq(air.config(n), air.const(v != "true"))
+                                          for n, v in when_atoms(when)))
             derived = compiler.compile()
-            if not _implies(derived, claimed):
+            if when is not None and not _implies(derived, goal):
+                raise _Objection("G5: a normal return under the configuration precondition bypasses the check")
+            if not _implies(derived, goal):
                 raise _Objection(f"G2: cited code establishes {derived}, which does not imply claimed {claimed}")
         for atom in _atoms(claimed):
             if "member" in atom and "relation-meaning:" + atom["member"][0] not in premises:

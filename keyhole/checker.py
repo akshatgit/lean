@@ -36,12 +36,23 @@ def core_binary() -> str:
 
 
 @dataclass
+class ConfigFlip:
+    flag: str
+    safe_value: str
+    unsafe_value: str
+    observed_value: str | None = None
+    witness: dict | None = None
+
+
+@dataclass
 class EffectResult:
     effect: object
     verdict: str              # safe | safe_assumed | violation | possible_violation | unknown
     witness: dict | None = None
     why: str | None = None
     blocking_calls: list[str] = field(default_factory=list)
+
+    config_flips: list[ConfigFlip] = field(default_factory=list)
 
 
 @dataclass
@@ -54,6 +65,7 @@ class EndpointResult:
     # against.  A clean green verdict requires this to be empty.
     provenance: dict = field(default_factory=dict)
     verdict: str = "safe"
+    world: dict[str, str] = field(default_factory=dict)
 
 
 CONFIG_ASSUMPTION = ("{key} is server configuration (a settings field), assumed operator-controlled "
@@ -86,16 +98,48 @@ def _config_keyed_rules(endpoints: list, policy: Policy) -> list:
     return rules
 
 
-def check_endpoints(endpoints: list, policy: Policy) -> list:
+def effect_flags(effect):
+    return air.config_flags_in_pred([effect.selector, effect.guards, [f.to_json() for f in effect.facts]])
+
+
+def resolve_world(world, names):
+    normalized = {}
+    for key, value in (world or {}).items():
+        key = key.removeprefix(air.CONFIG_PREFIX)
+        normalized[key] = air.const(value)["const"]
+    resolved = {}
+    for key, value in normalized.items():
+        if key in names:
+            resolved[key] = value
+        else:
+            matches = [n for n in names if n.endswith("." + key)]
+            if len(matches) == 1 and matches[0] not in normalized:
+                resolved[matches[0]] = value
+    return resolved
+
+
+def check_endpoints(endpoints: list, policy: Policy, *, world: dict[str, str] | None = None) -> list:
     effects_json = []
+    flags = {(i, j): effect_flags(e) for i, ep in enumerate(endpoints) for j, e in enumerate(ep.effects)}
+    observed = resolve_world(world, {name for refs in flags.values() for name in refs})
+    worlds, probes = {}, {}
     for i, ep in enumerate(endpoints):
         for j, e in enumerate(ep.effects):
-            effects_json.append({"id": f"{i}:{j}", "kind": e.kind, "resource": e.resource,
-                                 "selector": e.selector, "guards": e.guards})
+            refs = flags[i, j]
+            pins = worlds[i, j] = {name: observed[name] for name in refs if name in observed}
+            entry = {"id": f"{i}:{j}", "kind": e.kind, "resource": e.resource, "world": pins,
+                     "selector": air.to_lean_pred(e.selector), "guards": air.to_lean_pred(e.guards),
+                     "facts": air.to_lean_pred([f.to_json() for f in e.facts])}
+            effects_json.append(entry)
+            probes[i, j] = sorted(n for n, vals in refs.items() if vals or pins.get(n) in ("true", "false"))[:16]
+            for name in probes[i, j]:
+                for value in ("true", "false"):
+                    effects_json.append({**entry, "id": f"flip:{i}:{j}:{name}:{value}",
+                                         "world": {**pins, name: value}})
     verdicts = {}
     if effects_json:
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump({"policy": _config_keyed_rules(endpoints, policy), "effects": effects_json}, f)
+            json.dump({"policy": air.to_lean_pred(_config_keyed_rules(endpoints, policy)), "effects": effects_json}, f)
             path = f.name
         try:
             out = subprocess.run([core_binary(), path], capture_output=True, text=True, check=True)
@@ -129,6 +173,22 @@ def check_endpoints(endpoints: list, policy: Policy) -> list:
         for j, e in enumerate(ep.effects):
             r = verdicts[f"{i}:{j}"]
             verdict = r["verdict"]
+            pins = worlds[i, j]
+            res.world.update(pins)
+            if verdict == "safe" and pins:
+                verdict = "safe_assumed"
+                for name, value in pins.items():
+                    res.provenance[f"config-world:{name}={value}"] = f"deployment pins {name} to {value}"
+            flips = []
+            for name in probes[i, j]:
+                results_by_value = {v: verdicts[f"flip:{i}:{j}:{name}:{v}"] for v in ("true", "false")}
+                for safe, unsafe in (("true", "false"), ("false", "true")):
+                    bad = results_by_value[unsafe]
+                    if results_by_value[safe]["verdict"] == "safe" and bad["verdict"] == "violation":
+                        flips.append(ConfigFlip(name, safe, unsafe, pins.get(name), bad.get("witness")))
+                        if pins.get(name) == unsafe:
+                            res.provenance[f"config-misconfigured:{name}={unsafe}"] = (
+                                f"deployment pins {name} to {unsafe}, policy requires {safe} for this effect")
             config_keys = sorted({atom["eq"][1]["param"] for atom in air.config_atoms(e.selector)})
             if config_keys and policy.allows_config_keyed(e.resource, e.kind):
                 for key in config_keys:
@@ -165,7 +225,7 @@ def check_endpoints(endpoints: list, policy: Policy) -> list:
                 if blockers:
                     verdict = "possible_violation"
             res.effects.append(EffectResult(
-                e, verdict, r.get("witness"), r.get("why"), blockers
+                e, verdict, r.get("witness"), r.get("why"), blockers, flips
             ))
             if e.assumed_from:
                 res.assumptions.append(f"trusted helper/summary for {e.assumed_from} (not reviewed)")
@@ -202,3 +262,23 @@ def _aggregate(res: EndpointResult, ep: Endpoint) -> str:
     if worst == "safe" and unreviewed:
         worst = "safe_assumed"
     return worst
+
+
+def summarize_config_invariants(results: list[EndpointResult]) -> list[dict]:
+    groups = {}
+    for res in results:
+        for effect in res.effects:
+            for flip in effect.config_flips:
+                key = flip.flag, flip.safe_value, flip.unsafe_value
+                group = groups.setdefault(key, dict(flag=flip.flag, required_value=flip.safe_value,
+                    flip_value=flip.unsafe_value, endpoints=set(), effect_count=0,
+                    observed_value=flip.observed_value, status="unverified"))
+                group["endpoints"].add(res.endpoint.key)
+                group["effect_count"] += 1
+    for group in groups.values():
+        group["endpoints"] = sorted(group["endpoints"])
+        group["endpoint_count"] = len(group["endpoints"])
+        if group["observed_value"] is not None:
+            group["status"] = "ok" if group["observed_value"] == group["required_value"] else "misconfigured"
+    return sorted(groups.values(), key=lambda g: (g["status"] != "misconfigured", -g["endpoint_count"],
+                                                   -g["effect_count"], g["flag"], g["required_value"]))

@@ -321,3 +321,69 @@ class ConfigIndex:
                         isinstance(t, ast.Name) and t.id == leaf for t in item.targets):
                     declared = True
         return declared
+
+    def settings_type(self, ctx, e, excluded, depth=0):
+        """Static type of a settings-object expression: a chain of attributes and
+        properties rooted at `self`, a typed parameter, a module global, a no-argument
+        call, or a local assigned exactly once from one of those."""
+        if depth > 6:
+            return None
+        purity = self.purity
+        if isinstance(e, ast.Name):
+            if e.id in excluded:
+                return None
+            items = ctx.bindings.get(e.id)
+            if items:
+                if len(items) != 1:
+                    return None
+                kind, payload = items[0]
+                if kind == "assign":
+                    return self.settings_type(ctx, payload[0], excluded, depth + 1) if payload[0] is not None else None
+                if kind not in ("self", "param"):
+                    return None
+            return purity.name_type(ctx, e.id)
+        if isinstance(e, ast.Attribute):
+            base = self.settings_type(ctx, e.value, excluded, depth + 1)
+            if not base or base[0] != "inst":
+                return None
+            return self._property_type(base[1], e.attr) or purity._field_type(base[1], e.attr)
+        if isinstance(e, ast.Call) and not e.args and not e.keywords:
+            return purity.etype(ctx, e)
+        return None
+
+    def _property_type(self, q, attr):
+        """Return annotation of a plain `@property` `attr`, if every definition of it in
+        q's hierarchy is one and they agree."""
+        purity = self.index.purity
+        hierarchy = purity._hierarchy(q)
+        if hierarchy is None:
+            return None
+        found = []
+        for cls in hierarchy:
+            module, node = purity.class_defs[cls]
+            mctx = purity.module_ctx(module)
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == attr:
+                    if (isinstance(item, ast.AsyncFunctionDef) or len(item.decorator_list) != 1
+                            or purity.identity(mctx, item.decorator_list[0]) != ("builtin", "property")):
+                        return None
+                    found.append(purity.ann_type(mctx, item.returns))
+                elif isinstance(item, (ast.Assign, ast.AnnAssign)) and any(
+                        isinstance(t, ast.Name) and t.id == attr
+                        for t in (item.targets if isinstance(item, ast.Assign) else [item.target])):
+                    return None
+        if not found or any(t is None for t in found) or len(set(found)) != 1:
+            return None
+        return found[0] if found[0][0] == "inst" else None
+
+    def field_name(self, ctx, expr, excluded):
+        if not self.settings or not isinstance(expr, ast.Attribute):
+            return None
+        t = self.settings_type(ctx, expr.value, excluded)
+        if t and t[0] == "inst" and self.declared_field(t[1], expr.attr):
+            return f"{t[1]}.{expr.attr}"
+        return None
+
+    def boolean(self, name):
+        cls, _, leaf = name.rpartition(".")
+        return self.purity._field_type(cls, leaf) == ("val", "bool")

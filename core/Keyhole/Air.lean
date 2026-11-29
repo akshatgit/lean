@@ -15,6 +15,7 @@ inductive Term where
   | principal (attr : String)   -- authenticated caller attribute
   | field (name : String)       -- column of the row being touched
   | const (v : Value)
+  | config (name : String)      -- server configuration value (operator controlled)
   deriving DecidableEq, Repr, Inhabited
 
 /-- The predicate language shared by selectors, guards and policies. -/
@@ -33,12 +34,14 @@ structure Env where
   principal : String → Value
   row       : String → Value
   rels      : String → Value → Value → Bool
+  config    : String → Value
 
 def Term.eval (env : Env) : Term → Value
   | .param n     => env.params n
   | .principal a => env.principal a
   | .field f     => env.row f
   | .const v     => v
+  | .config n    => env.config n
 
 def Pred.eval (env : Env) : Pred → Bool
   | .tt           => true
@@ -58,18 +61,29 @@ inductive Kind where
   | read | update | delete | create | execute
   deriving DecidableEq, Repr, Inhabited
 
+/-- A hypothesis that applies only where its antecedent holds: a guard that is in
+force only under a deployment condition, or a fact about the row with a given key. -/
+structure Fact where
+  ante  : Pred
+  concl : Pred
+  deriving Repr, Inhabited
+
+def Fact.holds (f : Fact) (env : Env) : Bool := !f.ante.eval env || f.concl.eval env
+
 structure Effect where
   kind     : Kind
   resource : String
   selector : Pred
   guards   : List Pred
+  facts    : List Fact := []
   deriving Repr, Inhabited
 
 /-- Guards and selector as one predicate. -/
 def Effect.hyp (e : Effect) : Pred := e.guards.foldr Pred.and e.selector
 
 /-- Can this effect touch the row described by `env`? -/
-def Effect.touches (e : Effect) (env : Env) : Bool := e.hyp.eval env
+def Effect.touches (e : Effect) (env : Env) : Bool :=
+  e.hyp.eval env && e.facts.all (fun f => f.holds env)
 
 structure Rule where
   resource : String
@@ -88,5 +102,17 @@ def Policy.rule (pol : Policy) (res : String) (k : Kind) : Pred :=
 /-- The safety property: every row the effect can touch is allowed. -/
 def Safe (e : Effect) (pol : Policy) : Prop :=
   ∀ env, e.touches env = true → (pol.rule e.resource e.kind).eval env = true
+
+/-- A deployment world: values pinned for server-configuration atoms. -/
+abbrev World := List (String × Value)
+
+def World.holds (w : World) (env : Env) : Prop := ∀ kv ∈ w, env.config kv.1 = kv.2
+
+def World.pred (w : World) : Pred :=
+  w.foldr (fun kv p => .and (.eq (.config kv.1) (.const kv.2)) p) .tt
+
+/-- Safety in every deployment that satisfies `w`. -/
+def SafeIn (w : World) (e : Effect) (pol : Policy) : Prop :=
+  ∀ env, w.holds env → e.touches env = true → (pol.rule e.resource e.kind).eval env = true
 
 end Keyhole

@@ -164,19 +164,97 @@ theorem entailsAtom_sound (env : Env) (c : List Atom)
     | ff => simp [memberMatch] at hm
     | eq _ _ => simp [memberMatch] at hm
 
-/-- Every hypothesis conjunct entails some goal conjunct. -/
+def isConst : Term → Bool
+  | .const _ => true
+  | _        => false
+
+def Atom.terms : Atom → List Term
+  | .eq a b       => [a, b]
+  | .member _ s o => [s, o]
+  | _             => []
+
+/-- Two different constants are forced equal: the conjunct holds in no environment. -/
+def clash (c : List Atom) : Bool :=
+  let ts := c.flatMap Atom.terms
+  ts.any (fun a => ts.any (fun b =>
+    isConst a && isConst b && !decide (a = b) && conn (fuel c) (eqEdges c) a b))
+
+theorem clash_sound (env : Env) (c : List Atom) (h : clash c = true) :
+    ¬ (∀ a ∈ c, a.eval env = true) := by
+  intro hc
+  have hconn := conn_sound env (eqEdges c) (eqEdges_sound env c hc) (fuel c)
+  simp only [clash, List.any_eq_true, Bool.and_eq_true, Bool.not_eq_true',
+    decide_eq_false_iff_not] at h
+  obtain ⟨a, _, b, _, ⟨⟨ha, hb⟩, hne⟩, hab⟩ := h
+  have heq := hconn a b hab
+  cases a <;> cases b <;> simp_all [isConst, Term.eval]
+
+/-- Every satisfiable hypothesis conjunct entails some goal conjunct. -/
 def entails (hyp goal : Pred) : Bool :=
-  (dnf hyp).all (fun c => (dnf goal).any (fun g => g.all (entailsAtom c)))
+  (dnf hyp).all (fun c => clash c || (dnf goal).any (fun g => g.all (entailsAtom c)))
 
 theorem entails_sound (hyp goal : Pred) (h : entails hyp goal = true) :
     ∀ env, hyp.eval env = true → goal.eval env = true := by
   intro env hh
   obtain ⟨c, hc, hca⟩ := (dnf_iff env hyp).mp hh
-  simp only [entails, List.all_eq_true, List.any_eq_true] at h
-  obtain ⟨g, hg, hga⟩ := h c hc
-  apply (dnf_iff env goal).mpr
-  refine ⟨g, hg, fun a ha => ?_⟩
-  exact entailsAtom_sound env c hca a (hga a ha)
+  simp only [entails, List.all_eq_true, List.any_eq_true, Bool.or_eq_true] at h
+  rcases h c hc with hclash | ⟨g, hg, hga⟩
+  · exact absurd hca (clash_sound env c hclash)
+  · apply (dnf_iff env goal).mpr
+    refine ⟨g, hg, fun a ha => ?_⟩
+    exact entailsAtom_sound env c hca a (hga a ha)
+
+/-! ## Conditional hypotheses -/
+
+def addConcls (hyp : Pred) (fs : List Fact) : Pred :=
+  fs.foldr (fun f p => .and f.concl p) hyp
+
+theorem addConcls_eval (env : Env) (hyp : Pred) :
+    ∀ fs : List Fact, hyp.eval env = true → (∀ f ∈ fs, f.concl.eval env = true) →
+      (addConcls hyp fs).eval env = true := by
+  intro fs
+  induction fs with
+  | nil => intro h _; simpa [addConcls] using h
+  | cons f rest ih =>
+    intro h hf
+    simp only [addConcls, List.foldr_cons, Pred.eval, Bool.and_eq_true]
+    exact ⟨hf f (List.mem_cons_self ..), ih h (fun g hg => hf g (List.mem_cons_of_mem _ hg))⟩
+
+/-- Add the conclusion of every fact whose antecedent the hypothesis already entails,
+    and repeat (at most once per fact). Facts that never fire are dropped, which only
+    weakens the hypothesis. -/
+def activate : Nat → Pred → List Fact → Pred
+  | 0, hyp, _ => hyp
+  | n + 1, hyp, fs =>
+    activate n (addConcls hyp (fs.filter (fun f => entails hyp f.ante)))
+      (fs.filter (fun f => !entails hyp f.ante))
+
+theorem activate_sound (env : Env) :
+    ∀ n hyp fs, hyp.eval env = true → (∀ f ∈ fs, f.holds env = true) →
+      (activate n hyp fs).eval env = true := by
+  intro n
+  induction n with
+  | zero => intro hyp fs h _; simpa [activate] using h
+  | succ n ih =>
+    intro hyp fs h hf
+    simp only [activate]
+    apply ih
+    · apply addConcls_eval env hyp _ h
+      intro f hmem
+      obtain ⟨hin, hent⟩ := List.mem_filter.mp hmem
+      have hante := entails_sound hyp f.ante hent env h
+      have := hf f hin
+      simpa [Fact.holds, hante] using this
+    · intro f hmem
+      exact hf f (List.mem_filter.mp hmem).1
+
+/-- The effect's hypothesis with every applicable fact discharged. -/
+def Effect.full (e : Effect) : Pred := activate e.facts.length e.hyp e.facts
+
+theorem full_of_touches (e : Effect) (env : Env) (h : e.touches env = true) :
+    e.full.eval env = true := by
+  simp only [Effect.touches, Bool.and_eq_true, List.all_eq_true] at h
+  exact activate_sound env _ _ _ h.1 h.2
 
 /-! ## Counterexample construction (checked by evaluation, not trusted) -/
 
@@ -194,12 +272,8 @@ def Witness.toEnv (w : Witness) : Env where
   params n    := w.lookup (.param n)
   principal a := w.lookup (.principal a)
   row f       := w.lookup (.field f)
+  config n    := w.lookup (.config n)
   rels r a b  := w.facts.any (fun x => x.1 == r && x.2.1 == a && x.2.2 == b)
-
-def Atom.terms : Atom → List Term
-  | .eq a b       => [a, b]
-  | .member _ s o => [s, o]
-  | _             => []
 
 def Pred.terms : Pred → List Term
   | .eq a b       => [a, b]
@@ -207,10 +281,6 @@ def Pred.terms : Pred → List Term
   | .and p q      => p.terms ++ q.terms
   | .or p q       => p.terms ++ q.terms
   | _             => []
-
-def isConst : Term → Bool
-  | .const _ => true
-  | _        => false
 
 def firstIdx (p : Term → Bool) : List Term → Nat → Option Nat
   | [], _ => none
@@ -229,25 +299,29 @@ def classVal (c : List Atom) (ts : List Term) (t : Term) : Value :=
       | some i => "#w" ++ toString i
       | none   => "#w?"
 
-def mkWitness (c : List Atom) (goal : Pred) : Witness :=
-  let ts := (c.flatMap Atom.terms) ++ goal.terms
+def mkWitness (c : List Atom) (goal : Pred) (extra : List Term) : Witness :=
+  let ts := (c.flatMap Atom.terms) ++ goal.terms ++ extra
   let val := classVal c ts
   { vals  := ts.map (fun t => (t, val t)),
     facts := c.filterMap (fun a => match a with
       | .member r s o => some (r, val s, val o)
       | _ => none) }
 
-/-- Try each hypothesis conjunct; keep the first candidate that evaluation confirms. -/
-def findWitness (hyp goal : Pred) : List (List Atom) → Option Witness
+def Effect.factTerms (e : Effect) : List Term :=
+  e.facts.flatMap (fun f => f.ante.terms ++ f.concl.terms)
+
+/-- Try each hypothesis conjunct; keep the first candidate that evaluation confirms
+    against the effect itself (every fact included, fired or not). -/
+def findWitness (e : Effect) (goal : Pred) : List (List Atom) → Option Witness
   | [] => none
   | c :: cs =>
-    let w := mkWitness c goal
-    if hyp.eval w.toEnv = true ∧ goal.eval w.toEnv = false then some w
-    else findWitness hyp goal cs
+    let w := mkWitness c goal e.factTerms
+    if e.touches w.toEnv = true ∧ goal.eval w.toEnv = false then some w
+    else findWitness e goal cs
 
-theorem findWitness_spec (hyp goal : Pred) :
-    ∀ cs w, findWitness hyp goal cs = some w →
-      hyp.eval w.toEnv = true ∧ goal.eval w.toEnv = false := by
+theorem findWitness_spec (e : Effect) (goal : Pred) :
+    ∀ cs w, findWitness e goal cs = some w →
+      e.touches w.toEnv = true ∧ goal.eval w.toEnv = false := by
   intro cs
   induction cs with
   | nil => intro w h; simp [findWitness] at h
@@ -270,9 +344,9 @@ inductive Verdict where
   deriving Repr, Inhabited
 
 def check (e : Effect) (pol : Policy) : Verdict :=
-  if entails e.hyp (pol.rule e.resource e.kind) then .safe
+  if entails e.full (pol.rule e.resource e.kind) then .safe
   else
-    match findWitness e.hyp (pol.rule e.resource e.kind) (dnf e.hyp) with
+    match findWitness e (pol.rule e.resource e.kind) (dnf e.full) with
     | some w => .violation w
     | none   => .unknown "not entailed, and no counterexample was confirmed"
 
@@ -283,7 +357,7 @@ theorem check_sound (e : Effect) (pol : Policy) (h : check e pol = .safe) :
   split at h
   · rename_i hent
     intro env ht
-    exact entails_sound _ _ hent env ht
+    exact entails_sound _ _ hent env (full_of_touches e env ht)
   · split at h <;> simp at h
 
 /-- Every reported violation is a real counterexample in the semantics. -/
@@ -299,5 +373,43 @@ theorem check_witness (e : Effect) (pol : Policy) (w : Witness)
       subst h
       exact findWitness_spec _ _ _ _ hw
     · simp at h
+
+/-! ## Deployment worlds -/
+
+theorem World.pred_eval (env : Env) :
+    ∀ w : World, w.pred.eval env = true ↔ w.holds env := by
+  intro w
+  induction w with
+  | nil => simp [World.pred, World.holds, Pred.eval]
+  | cons kv rest ih =>
+    simp only [World.pred, List.foldr_cons, Pred.eval, Bool.and_eq_true, decide_eq_true_eq,
+      Term.eval, World.holds, List.mem_cons, forall_eq_or_imp]
+    exact and_congr Iff.rfl ih
+
+/-- The effect restricted to deployments that satisfy `w`. -/
+def Effect.inWorld (e : Effect) (w : World) : Effect := { e with guards := w.pred :: e.guards }
+
+theorem inWorld_touches (e : Effect) (w : World) (env : Env) :
+    (e.inWorld w).touches env = (w.pred.eval env && e.touches env) := by
+  simp [Effect.inWorld, Effect.touches, Effect.hyp, Pred.eval, Bool.and_assoc]
+
+def checkIn (w : World) (e : Effect) (pol : Policy) : Verdict := check (e.inWorld w) pol
+
+/-- SAFE under `w`: no request reaches a disallowed row in any deployment satisfying `w`. -/
+theorem checkIn_sound (w : World) (e : Effect) (pol : Policy) (h : checkIn w e pol = .safe) :
+    SafeIn w e pol := by
+  intro env hw ht
+  have := check_sound _ _ h env (by rw [inWorld_touches, (World.pred_eval env w).mpr hw, ht]; rfl)
+  simpa [Effect.inWorld] using this
+
+/-- VIOLATION under `w`: the witness is a deployment satisfying `w` together with a
+    request and a row that the effect touches and the policy forbids. -/
+theorem checkIn_witness (w : World) (e : Effect) (pol : Policy) (x : Witness)
+    (h : checkIn w e pol = .violation x) :
+    w.holds x.toEnv ∧ e.touches x.toEnv = true ∧
+      (pol.rule e.resource e.kind).eval x.toEnv = false := by
+  have ⟨ht, hg⟩ := check_witness _ _ _ h
+  rw [inWorld_touches, Bool.and_eq_true] at ht
+  exact ⟨(World.pred_eval _ w).mp ht.1, ht.2, by simpa [Effect.inWorld] using hg⟩
 
 end Keyhole

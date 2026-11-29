@@ -99,6 +99,8 @@ def _prompt(repo, index, ref, call, source, depth=3, policy=None):
 Return {"mode":"bool" or "raises","args":[formal names excluding self],"guard":PRED,
 "evidence":[verbatim lines from the primary helper]}. In bool mode every truthy
 return must establish PRED. In raises mode every normal return must establish PRED.
+A config-gated guarantee may include an optional "when" precondition made of equalities
+between {"config":"module.Settings.FIELD"} and {"const":"true" or "false"}, or their conjunction.
 Under-approximate what you claim: assert only facts the helper definitely establishes.
 Represent an opaque authorization check as a named member relation only if its success
 is required. If the guarantee cannot be expressed faithfully, return {"decline":"reason"}.
@@ -189,7 +191,7 @@ def summarize(repo, backend_name, backend, *, only=None, limit=None, refresh=Fal
                         _record(repo, "policy_suggestions", name, dict(answer, confirmed=False))
                     print(f"{name}\tpolicy-suggestion\tunconfirmed")
                     break
-                doc = {k: answer[k] for k in ("mode", "args", "guard", "evidence", "evidence_spans")
+                doc = {k: answer[k] for k in ("mode", "args", "guard", "when", "evidence", "evidence_spans")
                        if k in answer}
                 doc.update(call=name, kind="guard", status="assumed",
                            source={"file": ref.file, "sha256": source.sha256},

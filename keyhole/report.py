@@ -7,6 +7,8 @@ import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+from dataclasses import asdict
+from .checker import summarize_config_invariants
 from . import air
 
 LABEL = {
@@ -122,7 +124,7 @@ def _status_explanation(res) -> str:
 
 def _pretty_values(witness: dict) -> dict:
     """Group witness values by kind, renaming internal placeholders (#w3) to <v3>."""
-    out = {"param": {}, "principal": {}, "field": {}}
+    out = {"param": {}, "principal": {}, "field": {}, "config": {}}
     for term, value in witness.get("values", []):
         (kind, name), = term.items()
         if kind == "const":
@@ -171,6 +173,14 @@ def text_report(results, policy, verbose: bool = False) -> str:
             out.append(f"    {kind}: {o.call} ({o.reason}, line {o.line})")
         for key in sorted(res.provenance):
             out.append(f"    assumes [{key}]: {res.provenance[key]}")
+    invariants = summarize_config_invariants(results)
+    if invariants:
+        out.extend(["", "Security-critical configuration invariants",
+                    "  Flag | Required | Flip to | Blast radius | Observed | Status"])
+        for g in invariants:
+            out.append(f"  {g['flag']} | {g['required_value']} | {g['flip_value']} | "
+                       f"{g['endpoint_count']} endpoints, {g['effect_count']} effects | "
+                       f"{g['observed_value'] or 'unknown'} | {g['status'].upper()}")
     summary = ", ".join(f"{counts.get(k, 0)} {LABEL[k]}" for k in LABEL)
     out.append("")
     out.append(f"{len(results)} endpoints: {summary}")
@@ -185,7 +195,8 @@ def json_report(results) -> str:
             "air": res.endpoint.to_json(),
             "effects": [{"kind": er.effect.kind, "resource": er.effect.resource,
                          "verdict": er.verdict, "witness": er.witness, "why": er.why,
-                         "blocking_calls": er.blocking_calls}
+                         "blocking_calls": er.blocking_calls,
+                         **({"config_flips": [asdict(f) for f in er.config_flips]} if er.config_flips else {})}
                         for er in res.effects],
             "assumptions": res.assumptions,
             "provenance": [{"id": key, "reason": res.provenance[key]}
@@ -572,6 +583,20 @@ def html_report(results, policy, title: str = "Keyhole security report") -> str:
         f"{incomplete} of {len(results)} endpoints ({unknown_rate:.1f}%) contain unmodeled operations. "
         "A Lean verdict proves the extracted AIR, not that extraction from the application was complete."
     )
+    config_section = ""
+    invariants = summarize_config_invariants(results)
+    if invariants:
+        rows = []
+        for g in invariants:
+            color = {"ok": "safe", "misconfigured": "violation", "unverified": "muted"}[g["status"]]
+            cells = (g["flag"], g["required_value"], g["flip_value"], g["endpoint_count"],
+                     g["effect_count"], g["observed_value"] or "unknown")
+            rows.append("<tr>" + "".join(f"<td>{_h(v)}</td>" for v in cells)
+                        + f'<td style="color:var(--{color})">{g["status"].upper()}</td></tr>')
+        headings = ("Flag", "Required", "Flip to", "Endpoints", "Effects", "Observed", "Status")
+        config_section = ("<section><h2>Deployment Configuration Invariants</h2><table><thead><tr>"
+                          + "".join(f"<th>{h}</th>" for h in headings) + "</tr></thead><tbody>"
+                          + "".join(rows) + "</tbody></table></section>")
     guide = """
       <details class="guide">
         <summary>How to read this report</summary>
@@ -598,7 +623,7 @@ def html_report(results, policy, title: str = "Keyhole security report") -> str:
         f'<main><div class="notice"><strong>Coverage warning:</strong> {_h(notice)}</div>'
         f'<h2>Endpoint verdicts</h2><section class="summary">{metric_cards(metrics)}</section>'
         f'<h2>Access coverage</h2><section class="summary">{metric_cards(coverage_metrics)}</section>'
-        f"{guide}"
+        f"{config_section}{guide}"
         '<section class="toolbar" aria-label="Report filters">'
         '<input id="filter-search" type="search" placeholder="Search endpoint, file, or resource…">'
         '<select id="filter-verdict"><option value="">All results</option>'
@@ -683,6 +708,7 @@ def stats_report(results) -> str:
     return json.dumps({
         "endpoints": len(results),
         "verdict_counts": verdict_counts,
+        "config_invariants": summarize_config_invariants(results),
         "modeled_accesses": _access_stats(results),
         "unknown_causes": {
             "by_reason": ordered(by_reason),

@@ -102,6 +102,24 @@ def _predicate(pred, args):
     raise ValueError("invalid predicate operator, arity or relation name")
 
 
+def when_atoms(pred):
+    error = "G5: when-precondition may only reference verified server configuration flags"
+    if not isinstance(pred, dict) or len(pred) != 1:
+        raise ValueError(error)
+    if "and" in pred and isinstance(pred["and"], list) and pred["and"]:
+        for part in pred["and"]:
+            yield from when_atoms(part)
+        return
+    pair = pred.get("eq")
+    if isinstance(pair, list) and len(pair) == 2:
+        for term, const in (pair, pair[::-1]):
+            if (isinstance(term, dict) and set(term) == {"config"} and isinstance(term["config"], str)
+                    and isinstance(const, dict) and set(const) == {"const"} and const["const"] in ("true", "false")):
+                yield term["config"], const["const"]
+                return
+    raise ValueError(error)
+
+
 @dataclass
 class GuardSummary:
     call: str
@@ -110,6 +128,7 @@ class GuardSummary:
     guard: object
     source: HelperSource
     certificate: dict | None = None
+    when: dict | bool | None = None
 
 
 def validate_guard(data, source):
@@ -150,4 +169,7 @@ def validate_guard(data, source):
     guard = _predicate(data.get("guard"), source.args)
     if guard is True:
         raise ValueError("vacuous guard")
-    return GuardSummary(data["call"], data["mode"], data["status"], guard, source, dict(data))
+    when = data.get("when")
+    if when is not None:
+        list(when_atoms(when))
+    return GuardSummary(data["call"], data["mode"], data["status"], guard, source, dict(data), when)

@@ -23,7 +23,7 @@ Pred = Any  # bool | dict
 KINDS = ("read", "update", "delete", "create", "execute")
 PARAM_SOURCES = ("path", "query", "body", "header", "cookie", "config")
 # A `config` param names a server-configuration value (a field of a settings object).
-# Lean quantifies over it like any param; it is NOT attacker controlled, and a policy
+# The wire form has its own Lean constructor and can be pinned by a deployment world. A policy
 # may allow rows keyed by it (`config_keyed`) under a recorded operator assumption.
 CONFIG_PREFIX = "config:"
 PARAM_TYPES = ("uuid", "int", "str", "bool", "other")
@@ -39,8 +39,58 @@ def config_param(qualified: str) -> Term:
     return {"param": CONFIG_PREFIX + qualified}
 
 
+def config(qualified: str) -> Term:
+    return {"config": qualified}
+
+
+def config_name(t: Any) -> str | None:
+    if isinstance(t, dict) and len(t) == 1:
+        if isinstance(t.get("config"), str):
+            return t["config"]
+        name = t.get("param")
+        if isinstance(name, str) and name.startswith(CONFIG_PREFIX):
+            return name[len(CONFIG_PREFIX):]
+    return None
+
+
 def is_config_term(t) -> bool:
-    return isinstance(t, dict) and isinstance(t.get("param"), str) and t["param"].startswith(CONFIG_PREFIX)
+    return config_name(t) is not None
+
+
+def to_lean_term(term):
+    name = config_name(term)
+    return config(name) if name is not None else term
+
+
+def to_lean_pred(pred):
+    if isinstance(pred, list):
+        return [to_lean_pred(p) for p in pred]
+    if isinstance(pred, dict):
+        if is_config_term(pred):
+            return to_lean_term(pred)
+        return {k: to_lean_pred(v) for k, v in pred.items()}
+    return pred
+
+
+def config_flags_in_pred(pred) -> dict[str, set[str]]:
+    flags = {}
+    todo = [pred]
+    while todo:
+        node = todo.pop()
+        name = config_name(node)
+        if name is not None:
+            flags.setdefault(name, set())
+        elif isinstance(node, dict):
+            if "eq" in node:
+                a, b = node["eq"]
+                for term, other in ((a, b), (b, a)):
+                    name = config_name(term)
+                    if name is not None and other.get("const") in ("true", "false"):
+                        flags.setdefault(name, set()).add(other["const"])
+            todo.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            todo.extend(node)
+    return flags
 
 
 def config_atoms(pred) -> list:
@@ -52,9 +102,9 @@ def config_atoms(pred) -> list:
             if "eq" in node:
                 a, b = node["eq"]
                 if is_config_term(b) and isinstance(a, dict) and "field" in a:
-                    out.append(eq({"field": a["field"]}, {"param": b["param"]}))
+                    out.append(eq({"field": a["field"]}, config_param(config_name(b))))
                 elif is_config_term(a) and isinstance(b, dict) and "field" in b:
-                    out.append(eq({"field": b["field"]}, {"param": a["param"]}))
+                    out.append(eq({"field": b["field"]}, config_param(config_name(a))))
             else:
                 todo.extend(node.values())
         elif isinstance(node, (list, tuple)):
@@ -106,6 +156,8 @@ def or_(*ps: Pred) -> Pred:
 
 def show_term(t: Term) -> str:
     (k, v), = t.items()
+    if k == "config":
+        return CONFIG_PREFIX + v
     if k == "param":
         return v if v.startswith(CONFIG_PREFIX) else f"param.{v}"
     if k == "principal":
@@ -140,6 +192,15 @@ class Param:
 
 
 @dataclass
+class Fact:
+    when: Pred
+    then: Pred
+
+    def to_json(self):
+        return {"when": self.when, "then": self.then}
+
+
+@dataclass
 class Effect:
     kind: str
     resource: str
@@ -151,9 +212,13 @@ class Effect:
 
     uses_assumed_guard: bool = False
 
+    facts: list[Fact] = field(default_factory=list)
+
     def to_json(self) -> dict:
         d = {"kind": self.kind, "resource": self.resource,
              "selector": self.selector, "guards": self.guards, "line": self.line}
+        if self.facts:
+            d["facts"] = [f.to_json() for f in self.facts]
         if self.uses_assumed_guard:
             d["uses_assumed_guard"] = True
         if self.assumed_from:
