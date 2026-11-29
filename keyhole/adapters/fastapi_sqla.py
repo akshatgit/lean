@@ -708,6 +708,7 @@ class _HelperAnalysis:
     required_depth: int = 0
     facts: list = field(default_factory=list)
     row_facts: dict = field(default_factory=dict)
+    resource_facts: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -736,6 +737,9 @@ class _DepAnalysis:
 def _origin_effect_ids(origin):
     if origin and origin[0] in ("caller", "callers"):
         yield from origin[1]
+    elif origin and origin[0] == "paths":
+        for value, _ in origin[1]:
+            yield from _origin_effect_ids(value)
     elif origin and origin[0] == "struct":
         for _, value in origin[2]:
             yield from _origin_effect_ids(value)
@@ -792,6 +796,8 @@ class _AnalysisState:
     global_assumed_from: str | None = None
     origins: dict = field(default_factory=dict)
     facts: list = field(default_factory=list)
+    resource_facts: dict = field(default_factory=dict)
+    config_pins: frozenset = frozenset()
 
 
 def falls_only_by_return(fn) -> bool:
@@ -940,6 +946,8 @@ class _FunctionSyntax:
             name for stmt in fn.body for scope in ast.walk(stmt)
             if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
             for n in ast.walk(scope) if isinstance(n, (ast.Nonlocal, ast.Global)) for name in n.names)
+        self.written_fields = {n.attr for n in nodes if isinstance(n, ast.Attribute)
+                               and isinstance(n.ctx, (ast.Store, ast.Del))}
         self.has_walrus = any(isinstance(n, ast.NamedExpr) for n in nodes)
         self.has_yield = any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in nodes)
 
@@ -978,6 +986,8 @@ class _FunctionAnalyzer:
         self.creates = {}         # var -> {"model", "fields", "line"}
         self.queries: dict[str, _QueryState] = {}
         self.query_results: dict[str, _QueryState] = {}
+        self.resource_facts = {}
+        self.config_pins = frozenset()
         self.facts = []
         self.global_guards = []
         self.write_path_guards = []
@@ -996,6 +1006,7 @@ class _FunctionAnalyzer:
         # variable spelling that could survive a rebind or a control-flow join.
         self.access_writes = {}
         self.access_loads = {}
+        self.nonnull_param_uses = set()
         self.access_calls = set()
         self.returned_row = None
         self.returned_rows: list[dict | None] = []
@@ -1094,6 +1105,9 @@ class _FunctionAnalyzer:
         terminal_states = list(self.return_states)
         if falls_through:
             terminal_states.append(self._snapshot())
+        if self.helper_mode and terminal_states and self.index and not self.syntax.has_yield:
+            for state in terminal_states:
+                self._export_row_facts(state)
         if terminal_states:
             self._restore(self._merge_states(terminal_states))
         self._finalize_returned_query()
@@ -1623,7 +1637,7 @@ class _FunctionAnalyzer:
             copy.deepcopy(self.queries), copy.deepcopy(self.query_results), copy.deepcopy(self.values),
             dict(self.var_types), set(self.updated), dict(self.unresolved_values),
             dict(self.run_models), self.principal_rebound, self.global_assumed_from,
-            dict(self.origins), list(self.facts),
+            dict(self.origins), list(self.facts), copy.deepcopy(self.resource_facts), self.config_pins,
         )
 
     def _restore(self, state: _AnalysisState):
@@ -1641,6 +1655,8 @@ class _FunctionAnalyzer:
         self.principal_rebound = state.principal_rebound
         self.global_assumed_from = state.global_assumed_from
         self.origins = dict(state.origins)
+        self.resource_facts = copy.deepcopy(state.resource_facts)
+        self.config_pins = state.config_pins
         self.facts = list(state.facts)
 
     @staticmethod
@@ -1679,6 +1695,34 @@ class _FunctionAnalyzer:
                 self.ep.unmodeled_checks.append(note)
             return common
         return [*common, union]
+
+    def _export_row_facts(self, state):
+        for name, row in state.rows.items():
+            resource = row["model"]
+            eid = row.get("effect_id")
+            if not row["guards"] or eid is None or any(e.resource == resource and e.kind != "read" and e._analysis_id >= eid
+                                  for e in self.ep.effects):
+                continue
+            selector = row["selector"]
+            if not isinstance(selector, dict):
+                continue
+            pk = self.index.purity.scalar_primary_key(self._pctx(), ast.Name(id=resource, ctx=ast.Load()))
+            if pk is None:
+                continue
+            for atom in selector.get("and", [selector]):
+                if not isinstance(atom, dict) or "eq" not in atom:
+                    continue
+                left, right = atom["eq"]
+                if left != air.fld(pk):
+                    left, right = right, left
+                if left != air.fld(pk) or not right.keys() <= {"principal", "param", "config", "const"}:
+                    continue
+                for guard in row["guards"]:
+                    if _field_rows(guard) == {name}:
+                        fact = air.Fact(atom, guard)
+                        facts = state.resource_facts.setdefault(resource, [])
+                        if fact not in facts:
+                            facts.append(fact)
 
     def _merge_facts(self, guards, facts, conditions):
         # A branch guard follows from a configuration only if EVERY other
@@ -1764,6 +1808,11 @@ class _FunctionAnalyzer:
                       for state in states]
         merged.facts = self._merge_facts([state.global_guards for state in states],
                                          [state.facts for state in states], conditions)
+        merged.config_pins = frozenset.intersection(*(state.config_pins for state in states))
+        merged.resource_facts = {}
+        for resource in set().union(*(state.resource_facts for state in states)):
+            facts = [state.resource_facts.get(resource, []) for state in states]
+            merged.resource_facts[resource] = self._merge_facts([[] for _ in states], facts, conditions)
         merged.write_path_guards = self._common_lists([state.write_path_guards for state in states])
         merged.global_assumed_from = next(
             (state.global_assumed_from for state in states if state.global_assumed_from), None
@@ -1845,7 +1894,10 @@ class _FunctionAnalyzer:
         }
         merged.origins = {}
         for name in set.intersection(*(set(state.origins) for state in states)):
-            joined = prov.join_all(state.origins[name] for state in states)
+            choices = [state.origins[name] for state in states]
+            if self.principal_chain and any(o[0] == "digest-row" for o in choices):
+                choices = [o[1] if o[0] == "matched-row" else o for o in choices]
+            joined = prov.join_all(choices)
             if joined is not None:
                 merged.origins[name] = joined
         merged.updated = set.intersection(*(state.updated for state in states)) if states else set()
@@ -2067,7 +2119,7 @@ class _FunctionAnalyzer:
             if name in self.origins:
                 return self.origins[name]
             if name in self.secret_params or name in self.credential_params:
-                return prov.SECRET
+                return prov.SECRET if [k for k, _ in ctx.bindings.get(name, ())] == ["param"] else None
             if name == self.principal and not self.principal_rebound:
                 return ("caller", frozenset(), True)
             if name in self.values and air.is_config_term(self.values[name]):
@@ -2087,8 +2139,17 @@ class _FunctionAnalyzer:
             base = self._origin(e.value, env, depth + 1)
             if base is None:
                 return None
+            if base[0] == "digest-row" and prov.secret_column(e.attr) and e.attr not in self.syntax.written_fields:
+                return ("stored-secret", base)
+            if base[0] == "matched-row" and e.attr.endswith("_id") and e.attr not in self.syntax.written_fields:
+                return prov.CRED
             if base[0] == "caller":
-                return self._row_field_origin(base)
+                field_origin = self._row_field_origin(base)
+                if (field_origin is None and env is None and self.principal_chain and prov.secret_column(e.attr)
+                        and isinstance(e.value, ast.Name) and e.value.id in self.rows
+                        and e.attr not in self.syntax.written_fields):
+                    return ("stored-secret", ("digest-row", e.value.id, base[1], None))
+                return field_origin
             if base[0] == "struct":
                 return dict(base[2]).get(e.attr)
             if base in (prov.CRED, prov.CONFIG):
@@ -2108,6 +2169,18 @@ class _FunctionAnalyzer:
             return None
         func = e.func
         ident = purity.identity(ctx, func)
+        if self.principal_chain and ident in (("ext", "secrets.compare_digest"), ("ext", "hmac.compare_digest")):
+            if len(e.args) == 2 and not e.keywords:
+                origins = [self._origin(arg, env, depth + 1) for arg in e.args]
+                for provided, stored in (origins, origins[::-1]):
+                    if provided == prov.NONEMPTY_SECRET and stored and stored[0] == "stored-secret":
+                        return ("credential-match", stored[1])
+            return None
+        if (self.principal_chain and len(e.args) == 1 and not e.keywords
+                and (_dotted(func) or "").rsplit(".", 1)[-1] == "decrypt_api_key"):
+            stored = self._origin(e.args[0], env, depth + 1)
+            if stored and stored[0] == "stored-secret" and self._verified_decrypt(e, ctx):
+                return stored
         if ident and ident[0] == "ext":
             if ident[1] in prov.JWT_DECODERS:
                 return prov.CRED if env is None and self._verified_jwt(e) else None
@@ -2131,7 +2204,7 @@ class _FunctionAnalyzer:
                     and base_ident[1] not in self.models):
                 # A DTO copy of a row keeps the row's identity (its id is copied).
                 inner = self._origin(e.args[0], env, depth + 1)
-                return inner if inner is not None and inner[0] == "caller" else None
+                return inner if inner is not None and inner[0] in ("caller", "paths") else None
             receiver = self._origin(func.value, env, depth + 1)
             if receiver is None:
                 return None
@@ -2140,6 +2213,9 @@ class _FunctionAnalyzer:
                     and receiver in (prov.CRED, prov.CONFIG):
                 if len(e.args) == 2 and not isinstance(e.args[1], ast.Constant):
                     return None
+                return receiver
+            if func.attr == "encode" and not e.args and not e.keywords and (
+                    receiver == prov.NONEMPTY_SECRET or receiver[0] == "stored-secret"):
                 return receiver
             if func.attr == "encode" and all(isinstance(a, ast.Constant) for a in e.args) and not e.keywords:
                 return self._preserving(receiver)
@@ -2168,9 +2244,42 @@ class _FunctionAnalyzer:
     @staticmethod
     def _preserving(o):
         """Origin through a credential-preserving transform (hash, encode, str)."""
+        if o == prov.NONEMPTY_SECRET:
+            return prov.SECRET
         if o in (prov.SECRET, prov.CRED, prov.CONFIG) or (o is not None and o[0] == "params"):
             return o
         return None
+
+    def _verified_decrypt(self, call, ctx, depth=0):
+        if depth > 2:
+            return False
+        ref, method = self._strict_ref(call, ctx)
+        purity = self.index.purity
+        if ref is None and isinstance(call.func, ast.Attribute):
+            receiver = self.index.registry.receiver(ctx, call.func.value)
+            if receiver and receiver[2] and len(receiver[1]) == 1:
+                targets = purity._method_defs(receiver[1][0], call.func.attr, exact=True)
+                if targets and len(targets) == 1:
+                    module, fn, owner = targets[0]
+                    ref = self.index.functions.get(f"{module}.{owner}.{fn.name}")
+                    method = True
+        if ref is None or ref.node.decorator_list or not isinstance(ref.node, ast.FunctionDef):
+            return False
+        bound = self._bound_arguments(ref.node, call, method)
+        if len(bound) != 1:
+            return False
+        name, = bound
+        inner = purity.ctx_for(ref.module, ref.node, ref.owner_class)
+        if prov.decrypts_argument(purity, inner, name):
+            return True
+        body = ref.node.body[1:] if ast.get_docstring(ref.node) else ref.node.body
+        if len(body) == 1 and isinstance(body[0], ast.Return):
+            expr = body[0].value
+            if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                    and expr.func.attr == "decrypt_api_key" and not expr.keywords and len(expr.args) == 1
+                    and isinstance(expr.args[0], ast.Name) and expr.args[0].id == name):
+                return self._verified_decrypt(expr, inner, depth + 1)
+        return False
 
     def _pure_helper_origin(self, qualified, call, depth):
         """A repository function whose body is a single `return EXPR`: the origin of EXPR
@@ -2222,6 +2331,8 @@ class _FunctionAnalyzer:
         if origin is None:
             return None
         tag = origin[0]
+        if tag == "paths":
+            return ("paths", tuple((self._map_origin(o, bound, id_map), pins) for o, pins in origin[1]))
         if tag in ("none", "secret", "cred", "config"):
             return origin
         if tag == "rowfield":
@@ -2271,6 +2382,16 @@ class _FunctionAnalyzer:
             return
         joined = prov.join_all(self.return_origins) if self.return_origins else None
         self.returned_origin = None if joined == prov.NONE else joined
+        if self.principal_chain and any(state.config_pins or o and o[0] == "paths"
+                                        for state, o in zip(self.return_states, self.return_origins)):
+            paths = []
+            for state, origin in zip(self.return_states, self.return_origins):
+                for value, pins in prov.return_paths(origin):
+                    path = (value, pins | state.config_pins)
+                    if path not in paths and value != prov.NONE:
+                        paths.append(path)
+            if paths:
+                self.returned_origin = ("paths", tuple(paths))
 
     def _callable_dependency(self, module, dep):
         """Identify the implementation invoked on a uniquely bound module instance."""
@@ -2475,6 +2596,9 @@ class _FunctionAnalyzer:
         if isinstance(e, ast.Constant) and e.value is not None:
             return air.const(e.value)
         if isinstance(e, ast.Name) and e.id in self.ep.params:
+            if (self.index and id(e) not in self.nonnull_param_uses
+                    and any(kind != "param" for kind, _ in self._pctx().bindings.get(e.id, ()))):
+                return None  # A rebound local no longer denotes the request or helper argument.
             return air.param(e.id)
         if isinstance(e, ast.Name) and e.id in self.column_aliases:
             model, attr = self.column_aliases[e.id]
@@ -2548,6 +2672,12 @@ class _FunctionAnalyzer:
                     return None
         return None
 
+    def _comparison_operand(self, expr, ctx):
+        if (self.index and isinstance(expr, ast.Call) and len(expr.args) == 1 and not expr.keywords
+                and self.index.purity.identity(ctx, expr.func) == ("builtin", "str")):
+            return expr.args[0]
+        return expr
+
     def _sql_wrapper(self, call):
         if not self.index or call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
             return None
@@ -2598,8 +2728,11 @@ class _FunctionAnalyzer:
             if (query_model and self.index and isinstance(e.comparators[0], ast.Constant)
                     and e.comparators[0].value is None):
                 return air.eq(self._sql_column(e.left, query_model), air.const(None))
-            a = self.term(e.left, query_model=query_model)
-            b = self.term(e.comparators[0], query_model=query_model)
+            left, right = e.left, e.comparators[0]
+            if query_model is None and self.index:
+                left, right = (self._comparison_operand(x, self._pctx()) for x in (left, right))
+            a = self.term(left, query_model=query_model)
+            b = self.term(right, query_model=query_model)
             if a is None or b is None:
                 raise _Unsupported("filter term")
             return True if query_model and a == b else air.eq(a, b)
@@ -2650,7 +2783,8 @@ class _FunctionAnalyzer:
             if isinstance(op, ast.IsNot) and isinstance(rhs, ast.Constant) and rhs.value is None:
                 return self._null_guard(e.left)
             if isinstance(op, ast.NotEq):
-                a, b = self.term(e.left), self.term(rhs)
+                a, b = (self.term(self._comparison_operand(x, self._pctx()) if self.index else x)
+                        for x in (e.left, rhs))
                 if a is None or b is None:
                     raise _Unsupported("guard term")
                 return air.eq(a, b)
@@ -2921,7 +3055,23 @@ class _FunctionAnalyzer:
                for stmt in body for n in ast.walk(stmt)):
             return None
         expr = body[-1].value
-        for stmt in reversed(body[:-1]):
+        ctx = self.index.purity.ctx_for(ref.module, fn, ref.owner_class)
+        bound = self._bound_arguments(fn, call)
+        if outer_bound is not None:
+            bound = {name: self._guard_operand(actual, outer_bound) for name, actual in bound.items()}
+        prefix = list(body[:-1])
+        while prefix and isinstance(prefix[0], ast.Assign):
+            stmt = prefix.pop(0)
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                return None
+            value = stmt.value
+            if (isinstance(value, ast.Call) and self.index.purity.identity(ctx, value.func) == ("builtin", "getattr")
+                    and len(value.args) == 3 and not value.keywords and isinstance(value.args[1], ast.Constant)
+                    and isinstance(value.args[1].value, str) and isinstance(value.args[2], ast.Constant)
+                    and value.args[2].value is None):
+                value = ast.Attribute(value=value.args[0], attr=value.args[1].value, ctx=ast.Load())
+            bound[stmt.targets[0].id] = self._guard_operand(value, bound)
+        for stmt in reversed(prefix):
             if (not isinstance(stmt, ast.If) or stmt.orelse or len(stmt.body) != 1
                     or not isinstance(stmt.body[0], ast.Return)):
                 return None
@@ -2932,10 +3082,6 @@ class _FunctionAnalyzer:
                 expr = ast.BoolOp(op=ast.Or(), values=[stmt.test, expr])
             # After an early False return the tail must hold. Drop the
             # negative condition, equivalently conjoining the tail with True.
-        bound = self._bound_arguments(fn, call)
-        if outer_bound is not None:
-            bound = {name: self._guard_operand(actual, outer_bound) for name, actual in bound.items()}
-        ctx = self.index.purity.ctx_for(ref.module, fn, ref.owner_class)
         guard = self._compile_bool(expr, bound, ctx)
         return None if guard is True else guard
 
@@ -3006,8 +3152,8 @@ class _FunctionAnalyzer:
         if isinstance(e, ast.Constant) and type(e.value) is bool:
             return e.value
         if isinstance(e, ast.Compare) and len(e.ops) == 1:
-            left = self._guard_operand(e.left, bound)
-            right = self._guard_operand(e.comparators[0], bound)
+            left, right = (self._guard_operand(self._comparison_operand(x, ctx), bound)
+                           for x in (e.left, e.comparators[0]))
             if isinstance(e.ops[0], ast.Is) and isinstance(right, ast.Constant) and right.value is None:
                 try:
                     return self._null_guard(left)
@@ -3240,6 +3386,21 @@ class _FunctionAnalyzer:
         else:
             yield test, truthy
 
+    def _credential_branch(self, expr, truth):
+        if not truth:
+            return
+        origin = self._origin(expr)
+        if isinstance(expr, ast.Name) and origin in (prov.SECRET, prov.CRED):
+            self.origins[expr.id] = prov.NONEMPTY_SECRET
+        if origin and origin[0] == "credential-match":
+            row = origin[1]
+            current = self.origins.get(row[1])
+            if current == row or (row[3] is None and current == ("caller", row[2], False)):
+                self.origins[row[1]] = ("matched-row", row)
+                qualified = ".".join(filter(None, (self.module, self.owner_class, self.fn.name)))
+                self._assume(f"principal-cred-compare:{qualified}",
+                             f"{qualified} matched the non-empty credential to this row's stored secret")
+
     def _add_path_guard(self, test, truthy: bool, line: int):
         """Record what `test == truthy` proves on this path.
 
@@ -3250,6 +3411,15 @@ class _FunctionAnalyzer:
         only widens the modeled access; attaching it to the wrong row would let Lean
         prove an access that was never checked."""
         for part, polarity in self._conjuncts(test, truthy):
+            if self.principal_chain:
+                try:
+                    flag = self._boolean_config_condition(part, polarity)
+                except _Unsupported:
+                    flag = None
+                pin = self._flag_equality(flag)
+                if pin:
+                    self.config_pins |= {pin}
+                self._credential_branch(part, polarity)
             pred = self._condition_pred(part, polarity)
             if pred is None or pred is True:
                 continue
@@ -3426,6 +3596,11 @@ class _FunctionAnalyzer:
                     self._model_calls_in([s.test], s.lineno)
                 base = self._snapshot()
                 self._restore(base)
+                if self.principal_chain and isinstance(s, (ast.For, ast.AsyncFor)) and isinstance(s.target, ast.Name):
+                    collection = self._origin(s.iter)
+                    query = self.query_results.get(s.iter.id) if isinstance(s.iter, ast.Name) else None
+                    if collection and collection[0] == "callers" and query and query.sqlmodel_entity_select:
+                        self.origins[s.target.id] = ("digest-row", s.target.id, collection[1], s.lineno)
                 self._block(s.body, conditional=True)
                 body = self._snapshot()
                 # Zero iterations is always possible; only facts common with the entry survive.
@@ -3439,7 +3614,7 @@ class _FunctionAnalyzer:
                 # __exit__ may suppress a denial and continue after this block.
                 enclosing_with, self.inside_with = self.inside_with, True
                 try:
-                    if isinstance(self.summaries, Summaries) and (
+                    if self.helper_mode or isinstance(self.summaries, Summaries) and (
                             self.summaries.guards or self.summaries.candidates is not None):
                         return self._guarded_with_body(s.body)
                     return self._block(s.body)
@@ -3529,7 +3704,10 @@ class _FunctionAnalyzer:
                     if effect and self._is_credential_lookup(value, effect):
                         effect._credential_lookup_fn = id(self.fn)
                         returned = self._query_row(built, effect, s.lineno)
-                    elif effect and built.terminal is None and built.sqlmodel_entity_select and self._direct_exec_first(value):
+                    elif effect and built.terminal is None and (
+                            built.sqlmodel_entity_select and self._direct_exec_first(value)
+                            or isinstance(value.func, ast.Attribute) and value.func.attr == "get"
+                            and _dotted(value.func.value) in self.db_vars):
                         returned = self._query_row(built, effect, s.lineno)
                 elif built is None and isinstance(value, ast.Call) and _dotted(value.func) not in self.models:
                     # `return helper(...)`: the helper's returned row is this function's,
@@ -3584,6 +3762,10 @@ class _FunctionAnalyzer:
             alias_model, alias_column = self.model_aliases.get(name), self.column_aliases.get(name)
             origins = self.run_models.get(value.id) if isinstance(value, ast.Name) else None
             prior_origin = self._origin(value)       # evaluated before the name is rebound
+            if (self.principal_chain and isinstance(value, ast.Constant) and value.value is True):
+                matched = [o[1] for o in self.origins.values() if o and o[0] == "matched-row"]
+                if len(matched) == 1:
+                    prior_origin = ("credential-match", matched[0])
             self.origins.pop(name, None)
             self._pending_origin = None
             models = self._assign_name(target, value, line) or origins or frozenset()
@@ -4039,6 +4221,9 @@ class _FunctionAnalyzer:
             expected = ["param", "assign"] if clear is not None else ["param"]
             if [kind for kind, _ in self._pctx().bindings.get(obj, [])] != expected:
                 return
+            if clear is not None:
+                self.nonnull_param_uses.update(id(n) for n in ast.walk(use.value)
+                                               if isinstance(n, ast.Name) and n.id == obj)
             self.access_loads[id(use.value)] = (obj, air.member(member[0], principal, air.param(obj)), provenance)
         self.access_calls.add(id(call))
         self._assume(provenance, f"policy models {key} solely as an access check whose truthy "
@@ -4113,20 +4298,22 @@ class _FunctionAnalyzer:
         bound.update({kw.arg: kw.value for kw in call.keywords if kw.arg})
         return bound
 
-    def _substitute_pred(self, pred, bound):
+    def _substitute_pred(self, pred, bound, *, unknown=True):
         """Instantiate helper parameters; unresolved terms widen the predicate."""
         if isinstance(pred, _AssumedPredicate):
-            part = self._substitute_pred(pred.predicate, bound)
+            part = self._substitute_pred(pred.predicate, bound, unknown=unknown)
             return _AssumedPredicate(part, pred.symbol) if isinstance(part, dict) else part
         if isinstance(pred, _KeyPredicate):
             keys = [self.term(bound.get(k["param"])) if "param" in k else k for k in pred.keys]
-            part = self._substitute_pred(dict(pred), bound)
-            return _KeyPredicate(part, keys) if isinstance(part, dict) and all(keys) else True
+            part = self._substitute_pred(dict(pred), bound, unknown=unknown)
+            return _KeyPredicate(part, keys) if isinstance(part, dict) and all(keys) else unknown
         if pred is True or pred is False:
             return pred
         (kind, value), = pred.items()
         if kind in ("and", "or"):
-            parts = [self._substitute_pred(part, bound) for part in value]
+            parts = [self._substitute_pred(part, bound, unknown=unknown) for part in value]
+            if None in parts:
+                return None
             return air.and_(*parts) if kind == "and" else air.or_(*parts)
 
         def term(item):
@@ -4144,11 +4331,11 @@ class _FunctionAnalyzer:
 
         if kind == "eq":
             left, right = (term(item) for item in value)
-            return air.eq(left, right) if left is not None and right is not None else True
+            return air.eq(left, right) if left is not None and right is not None else unknown
         if kind == "member":
             subject, obj = term(value[1]), term(value[2])
-            return air.member(value[0], subject, obj) if subject is not None and obj is not None else True
-        return True
+            return air.member(value[0], subject, obj) if subject is not None and obj is not None else unknown
+        return unknown
 
     def _analyze_repo_helper(self, ref, var, call, line, skip_first=False, *, propagate_guards=True):
         qualified = ".".join(x for x in (ref.module, ref.owner_class, ref.node.name) if x)
@@ -4227,6 +4414,8 @@ class _FunctionAnalyzer:
                     and self._model_of(actual) and actual.value.id not in self.rows
                     and actual.value.id not in self.creates):
                 role = f"column:{self._model_of(actual)}.{actual.attr}"   # `owner_column=Flow.user_id`
+            elif self.principal_chain and self._origin(actual) in (prov.SECRET, prov.NONEMPTY_SECRET):
+                role = "nonempty-credential" if self._origin(actual) == prov.NONEMPTY_SECRET else "credential"
             roles.append((name, role))
         # The child's analysis is a function of the argument roles and, for row
         # arguments, of the state each row is seeded with (model, selector, guards).
@@ -4263,6 +4452,8 @@ class _FunctionAnalyzer:
                 if role == "db":
                     child.db_vars.add(name)
                     child.ep.params.pop(name, None)
+                elif role in ("credential", "nonempty-credential"):
+                    child.origins[name] = prov.NONEMPTY_SECRET if role == "nonempty-credential" else prov.SECRET
                 elif role == "principal":
                     child.principal = name
                     child.ep.principal_binding = name
@@ -4304,6 +4495,7 @@ class _FunctionAnalyzer:
                 child.returned_origin, frozenset(child.visited_functions), child.hit_depth_limit,
                 child.hit_cycle, frozenset(child.cycle_cut_targets), child.max_checked_depth - self.depth,
             )
+            analysis.resource_facts = child.resource_facts if not child.syntax.has_yield else {}
             analysis.facts = child.facts
             analysis.row_facts = {n: child.rows[n]["facts"] for n in seeded_guards
                                   if n in child.rows and child.rows[n].get("facts")}
@@ -4363,6 +4555,16 @@ class _FunctionAnalyzer:
                     check.expression, line, check.origin or f"{source_file}:{check.line}", site,
                     check.oracle_target))
 
+    def _instantiate_facts(self, facts, bound):
+        for fact in facts:
+            # Dropping an unresolved conjunct would weaken the antecedent.
+            when = self._substitute_pred(fact.when, bound, unknown=None)
+            if when is None:
+                continue
+            then = self._substitute_pred(fact.then, bound)
+            if then is not True:
+                yield air.Fact(when, then)
+
     def _apply_helper_analysis(self, analysis, bound, var, line, symbol, call, source_file,
                                *, propagate_guards=False):
         site = self._call_site(call)
@@ -4373,8 +4575,10 @@ class _FunctionAnalyzer:
         for effect in analysis.effects:
             child_id = getattr(effect, "_analysis_id", None)
             copied = copy.deepcopy(effect)
-            copied.facts = [*self.facts, *(air.Fact(f.when, self._substitute_pred(f.then, bound))
-                                            for f in copied.facts)]
+            copied.facts = [*self.facts, *self.resource_facts.get(copied.resource, ()),
+                            *self._instantiate_facts(copied.facts, bound)]
+            if copied.kind != "read":
+                self.resource_facts.pop(copied.resource, None)
             copied.selector = self._substitute_pred(copied.selector, bound)
             copied.guards = [
                 *self.global_guards,
@@ -4399,6 +4603,11 @@ class _FunctionAnalyzer:
             self._assume(key, reason)  # whatever the helper's model assumed, the caller assumes
 
         if propagate_guards:
+            for resource, facts in analysis.resource_facts.items():
+                active = self.resource_facts.setdefault(resource, [])
+                for fact in self._instantiate_facts(facts, bound):
+                    if fact not in active:
+                        active.append(fact)
             self.facts.extend(air.Fact(f.when, self._substitute_pred(f.then, bound)) for f in analysis.facts)
             for name, facts in analysis.row_facts.items():
                 actual = bound.get(name)
@@ -4580,7 +4789,9 @@ class _FunctionAnalyzer:
         for effect in dep.effects:
             child_id = getattr(effect, "_analysis_id", None)
             copied = copy.deepcopy(effect)
-            copied.facts = [*self.facts, *copied.facts]
+            copied.facts = [*self.facts, *self.resource_facts.get(copied.resource, ()), *copied.facts]
+            if copied.kind != "read":
+                self.resource_facts.pop(copied.resource, None)
             copied.guards = [*self.global_guards, *copied.guards]
             copied.assumed_from = copied.assumed_from or self.global_assumed_from
             copied.line = line
@@ -4635,6 +4846,8 @@ class _FunctionAnalyzer:
             for child_id in candidates:
                 copied = id_map[child_id]
                 self._principal_effect_ids.add(copied._analysis_id)
+                if any(k.startswith("principal-cred-compare:") for k in dep.assumptions):
+                    copied.uses_assumed_guard = True
                 if not self.helper_mode:
                     copied.guards.append(identity)
             return
@@ -4663,20 +4876,35 @@ class _FunctionAnalyzer:
         or configuration-keyed lookup (key never a request parameter), a DTO copy of one,
         or the principal the child was itself given.  Then those reads, and the
         child's own principal reads when it forwards its principal, fetched the caller."""
-        origin = dep.returned_origin
-        if not prov.is_caller(origin):
-            return set()
-        eids = set(origin[1])
-        if origin[2]:
-            if not dep.principal_effect_ids and not eids:
+        eids = set()
+        exclusions = []
+        for origin, pins in prov.return_paths(dep.returned_origin):
+            ids = set()
+            if prov.is_caller(origin):
+                ids.update(origin[1])
+                if origin[2]:
+                    ids.update(dep.principal_effect_ids)
+            if ids and all(i in id_map and id_map[i].kind == "read" and
+                           getattr(id_map[i], "_key_origin", None) in (prov.CRED, prov.CONFIG)
+                           for i in ids):
+                eids.update(ids)
+                continue
+            if not pins:
                 return set()
-            eids |= dep.principal_effect_ids
-        reads = [id_map.get(eid) for eid in eids]
-        if any(e is None or e.kind != "read" for e in reads) or len({e.resource for e in reads}) > 1:
+            exclude = air.or_(*(air.eq(air.config(k), air.const(not v)) for k, v in sorted(pins)))
+            if exclude not in exclusions:
+                exclusions.append(exclude)
+        if len({id_map[i].resource for i in eids}) > 1:
             return set()
-        # Each read's key, resolved at this boundary, must be a credential or config
-        # value -- never a request parameter, never unknown (Risk note, step 1d).
-        if any(getattr(e, "_key_origin", None) not in (prov.CRED, prov.CONFIG) for e in reads):
+        if exclusions and eids:
+            if not self.helper_mode:
+                when = air.and_(*exclusions)
+                attr = self.policy.id_attr if self.policy else "id"
+                identity = air.eq(air.fld(attr), air.principal(attr))
+                for i in eids:
+                    id_map[i].facts.append(air.Fact(when, identity))
+                self._assume(f"principal-return-conditional:{dep_name}",
+                             f"{dep_name} returns the caller under the verified configuration condition")
             return set()
         if eids:
             self._assume(f"principal-return:{dep_name}",
@@ -5357,8 +5585,10 @@ class _FunctionAnalyzer:
         effect = air.Effect(
             kind, model, selector, guards, line,
             assumed_from or self.global_assumed_from,
-            facts=[*self.facts, *((row or {}).get("facts", []))],
+            facts=[*self.facts, *self.resource_facts.get(model, ()), *((row or {}).get("facts", []))],
         )
+        if kind != "read":
+            self.resource_facts.pop(model, None)
         effect.origin = (self.ep.file, line)
         effect._analysis_id = self._next_effect_id
         self._next_effect_id += 1

@@ -128,6 +128,10 @@ def prune_note(ref, test, var, cls, value):
 
 
 class Registry:
+    def is_bound_dispatch(self, symbol: str) -> bool:
+        return (isinstance(self.bindings, Bindings) or bool(self.bindings)) and (
+            symbol in self.guarded_forward or any(locator == symbol for locator, _ in self.bindings))
+
     def __init__(self, index):
         self.index = index
         self.purity = index.purity

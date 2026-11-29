@@ -125,7 +125,7 @@ class _Compiler:
         ):
             raise _Objection("G5: unsupported helper calling convention")
 
-    def term(self, e):
+    def term(self, e, *, comparison=False):
         if isinstance(e, ast.Constant) and type(e.value) in (str, int, bool, type(None)):
             return air.const(e.value)
         if isinstance(e, ast.Name):
@@ -141,7 +141,8 @@ class _Compiler:
         if isinstance(e, ast.Call) and len(e.args) == 1 and not e.keywords:
             purity, operand = self.index.purity, e.args[0]
             identity = purity.identity(self.ctx, e.func)
-            if identity == ("builtin", "str") and purity.etype(self.ctx, operand) == ("val", "str"):
+            if identity == ("builtin", "str") and (purity.etype(self.ctx, operand) == ("val", "str")
+                    or comparison and isinstance(operand, (ast.Name, ast.Attribute, ast.Constant))):
                 return self.term(operand)
             if identity == ("ext", "uuid.UUID"):
                 if isinstance(operand, ast.Constant) and isinstance(operand.value, str):
@@ -179,22 +180,14 @@ class _Compiler:
                     term = self.term(operand)
                     if air.is_config_term(term):
                         return air.eq(term, air.const(polarity))
+        if (isinstance(e, ast.Compare) and len(e.ops) == 1 and isinstance(e.comparators[0], ast.Constant)
+                and e.comparators[0].value is None and isinstance(e.ops[0], ast.Is if truth else ast.IsNot)):
+            term = self.term(e.left)
+            return air.eq(term, air.const(None)) if term else True
         if isinstance(e, ast.Compare) and len(e.ops) == 1 and (
                 (truth and isinstance(e.ops[0], ast.Eq)) or (not truth and isinstance(e.ops[0], ast.NotEq))):
             left, right = e.left, e.comparators[0]
-            # Erase only matching conversions of statically canonical operands. str
-            # and UUID are not injective over arbitrary Python values.
-            if isinstance(left, ast.Call) and isinstance(right, ast.Call):
-                purity = self.index.purity
-                wrapper = purity.identity(self.ctx, left.func)
-                if (wrapper == purity.identity(self.ctx, right.func) and
-                    wrapper == ("builtin", "str") and
-                    all(len(c.args) == 1 and not c.keywords for c in (left, right))):
-                    operands = [c.args[0] for c in (left, right)]
-                    types = [purity.etype(self.ctx, x) for x in operands]
-                    if types[0] == types[1] and types[0] in (("val", "str"), ("val", "int"), ("val", "uuid.UUID")):
-                        left, right = operands
-            a, b = self.term(left), self.term(right)
+            a, b = self.term(left, comparison=True), self.term(right, comparison=True)
             return air.eq(a, b) if a and b and a != b else True
         if isinstance(e, (ast.Await, ast.Call)):
             return self.call(e, "bool") if truth else True

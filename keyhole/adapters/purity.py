@@ -1681,6 +1681,10 @@ class Purity:
 
     def function_free(self, module: str, fn, owner_class: str | None = None) -> bool:
         """True only if no call reachable from fn's body can touch the database."""
+        registry = getattr(self.index, "registry", None)
+        name = ".".join(filter(None, (module, owner_class, fn.name)))
+        if registry and registry.is_bound_dispatch(name):
+            return False
         if fn in self.certified_functions:
             return True
         key = id(fn)
@@ -1714,12 +1718,6 @@ class Purity:
 
     def _body_free(self, module: str, fn, owner_class) -> bool:
         if not self._decorators_ok(module, fn, owner_class):
-            return False
-        registry = getattr(self.index, "registry", None)
-        name = ".".join(filter(None, (module, owner_class, fn.name)))
-        if registry and registry.bindings and name in registry.guarded_forward:
-            # Only the binding-aware extractor can check implicit property calls
-            # on the exact instance. A context-free proof would bypass them.
             return False
         ctx = self.ctx_for(module, fn, owner_class)
         for stmt in fn.body:
@@ -2202,7 +2200,14 @@ class Purity:
             return {f"{m}.{c}.{n.name}" for m, n, c in self._method_defs_all(owner, name) or ()} or {symbol}
         return {symbol}
 
-    def _closure(self, roots, local_refs=None):
+    def certificate_roots(self, symbol):
+        owner, _, method = symbol.rpartition(".")
+        if owner in self.class_defs:
+            defs = self._method_defs_all(owner, method, exact=True)
+            return {f"{m}.{c}.{fn.name}" for m, fn, c in defs or ()}
+        return self._symbol_roots(symbol)
+
+    def _closure(self, roots, local_refs=None, *, exact_methods=False):
         seen = set()
         pending = list(roots)
         included_logging = False
@@ -2234,7 +2239,7 @@ class Purity:
                 continue
             seen.add(symbol)
             ctx = self.ctx_for(ref.module, ref.node, ref.owner_class)
-            if ctx.owner:
+            if ctx.owner and not (exact_methods and symbol in roots):
                 overrides = self._method_defs_all(ctx.owner, ref.node.name) or []
                 pending.extend(f"{m}.{c}.{n.name}" for m, n, c in overrides)
             scopes = [(ctx, stmt) for stmt in ref.node.body]
@@ -2373,8 +2378,8 @@ class Purity:
                            local_refs=local)
 
     def symbol_holes(self, symbol):
-        roots = self._symbol_roots(symbol)
-        closure = self._closure(roots)
+        roots = self.certificate_roots(symbol)
+        closure = self._closure(roots, exact_methods=True)
         return closure, self._holes(closure, roots, set(), inspect_construction=not self.is_logging_hub(symbol))
 
     def receiver_is_class_object(self, ctx: _Ctx, call: ast.Call) -> bool:

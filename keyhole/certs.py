@@ -57,9 +57,20 @@ def _verify(p, data, registry, db_stack_symbols):
     symbol = target.get("symbol") if isinstance(target, dict) else None
     if not isinstance(symbol, str):
         symbol = ""
+    def refused():
+        return VerifiedCert(data.get("id", ""), symbol, [], "", [], "REFUSED",
+                            ["bound service locator cannot be certified effect-free"])
+
+    registry = registry or getattr(p.index, "registry", None)
+    if registry and registry.is_bound_dispatch(symbol):
+        return refused()
     closure, live = p.symbol_holes(symbol)
+    if registry and any(registry.is_bound_dispatch(name) for name in closure):
+        return refused()
     digest = closure_digest(p, symbol, closure)
     objections = discharge.run_refuters(p, symbol, closure, db_stack_symbols=db_stack_symbols)
+    if not closure:
+        objections.append("missing or ambiguous certificate root")
     p.db_stack_symbols = set(db_stack_symbols)
     cert = VerifiedCert(data.get("id", ""), symbol, closure, digest, [], "VERIFIED", objections)
     if data.get("schema") != 1 or data.get("claim") != {"effects": []} or not isinstance(cert.id, str) or not cert.id:
@@ -188,7 +199,7 @@ def admit(index, directory, db_stack_symbols):
                 if name.rpartition(".")[0] == cert.symbol:
                     p.certified_functions.add(index.functions[name].node)
         else:
-            p.certified_functions.update(index.functions[q].node for q in p._symbol_roots(cert.symbol)
+            p.certified_functions.update(index.functions[q].node for q in p.certificate_roots(cert.symbol)
                                          if q in index.functions)
     for row in compile_residual_assumptions(certs)["assumptions"]:
         if any(e.id == row["id"] or (e.symbol == row["target"]["symbol"] and e.kind == "effects")
@@ -217,6 +228,9 @@ def draft_packets(p, packs, directory, backend, model, registry=None):
     results = []
     for pack in packs:
         symbol = pack["target"]
+        active_registry = registry or getattr(p.index, "registry", None)
+        if active_registry and active_registry.is_bound_dispatch(symbol):
+            continue
         path = existing.get(symbol)
         if path is None:
             while (directory / f"H-{number:04d}.yaml").exists():

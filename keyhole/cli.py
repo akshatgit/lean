@@ -64,6 +64,28 @@ def _assumptions(args, repo):
         raise SystemExit(f"invalid assumptions file {path}: {exc}")
 
 
+def _analysis_flags(sp):
+    sp.add_argument("--pyright-python", metavar="PATH", help="target interpreter for Pyright imports")
+    sp.add_argument("--certs", metavar="DIR")
+    sp.add_argument("--world", action="append", default=[], metavar="KEY=VALUE")
+    sp.add_argument("--bindings", metavar="FILE")
+    sp.add_argument("--pyright", nargs="?", const="basedpyright", metavar="EXECUTABLE")
+
+
+def _world(args, endpoints):
+    world = {}
+    if getattr(args, "bindings", None):
+        world.update(args._adapter.last_index.registry.bindings.config_values)
+    overrides = {}
+    for item in getattr(args, "world", ()):
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise SystemExit("--world expects KEY=VALUE")
+        overrides[key] = value
+    names = {n for ep in endpoints for e in ep.effects for n in effect_flags(e)}
+    return {**resolve_world(world, names), **resolve_world(overrides, names)}
+
+
 def cmd_scan(args) -> int:
     repo, policy, endpoints = _load(args)
     if args.air_dir:
@@ -78,18 +100,7 @@ def cmd_scan(args) -> int:
             if occurrences[name] > 1:
                 name = f"{name}--{occurrences[name]}"
             (d / f"{name}.json").write_text(json.dumps(ep.to_json(), indent=2))
-    world = {}
-    if getattr(args, "bindings", None):
-        world.update(args._adapter.last_index.registry.bindings.config_values)
-    overrides = {}
-    for item in getattr(args, "world", ()):
-        key, sep, value = item.partition("=")
-        if not sep or not key:
-            raise SystemExit("--world expects KEY=VALUE")
-        overrides[key] = value
-    names = {n for ep in endpoints for e in ep.effects for n in effect_flags(e)}
-    world = {**resolve_world(world, names), **resolve_world(overrides, names)}
-    results = check_endpoints(endpoints, policy, world=world)
+    results = check_endpoints(endpoints, policy, world=_world(args, endpoints))
     if args.format == "json":
         text = report.json_report(results)
     elif args.format == "sarif":
@@ -142,7 +153,7 @@ def cmd_explain(args) -> int:
 
 def cmd_worklist(args) -> int:
     _repo, policy, endpoints = _load(args)
-    results = check_endpoints(endpoints, policy)
+    results = check_endpoints(endpoints, policy, world=_world(args, endpoints))
     purity = args._adapter.last_index.purity
     data = (worklist.build_phase2(results) if args.phase2 else
             worklist.build(results, purity, top=args.top, include_possible=args.include_possible))
@@ -312,11 +323,7 @@ def main(argv=None) -> int:
         if name == "scan":
             sp.add_argument("--format", choices=["text", "json", "sarif", "html"], default="text")
             sp.add_argument("--out")
-            sp.add_argument("--pyright-python", metavar="PATH", help="target interpreter for Pyright imports")
-            sp.add_argument("--certs", metavar="DIR")
-            sp.add_argument("--world", action="append", default=[], metavar="KEY=VALUE")
-            sp.add_argument("--bindings", metavar="FILE")
-            sp.add_argument("--pyright", nargs="?", const="basedpyright", metavar="EXECUTABLE")
+            _analysis_flags(sp)
             sp.add_argument("--air-dir", help="write each endpoint's AIR JSON here")
             sp.add_argument("--include-tests", action="store_true", help="include tests/ and test_*.py routes")
             sp.add_argument("--stats", metavar="PATH", help="write coverage statistics JSON to PATH")
@@ -369,6 +376,7 @@ def main(argv=None) -> int:
         sp.add_argument("--assumptions")
         sp.add_argument("--adapter")
         if name == "worklist":
+            _analysis_flags(sp)
             sp.add_argument("--phase2", action="store_true", help="rank blocked effects and guard targets")
             sp.add_argument("--include-possible", action="store_true",
                             help="also rank effect-capable blockers on POSSIBLE VIOLATION endpoints")

@@ -156,7 +156,9 @@ def prompt_packs(worklist: dict, purity, limit: int = 25) -> list:
     from .discharge import MENU
 
     packs = []
-    wanted = [step["target"] for step in worklist["greedy_cover"]][:limit]
+    registry = getattr(getattr(purity, "index", None), "registry", None)
+    wanted = [step["target"] for step in worklist["greedy_cover"]
+              if not registry or not registry.is_bound_dispatch(step["target"])][:limit]
     by_target = {item["target"]: item for item in worklist["targets"]}
     for target in wanted:
         item = by_target[target]

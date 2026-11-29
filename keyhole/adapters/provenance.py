@@ -38,6 +38,7 @@ import ast
 
 NONE = ("none",)
 SECRET = ("secret",)
+NONEMPTY_SECRET = ("nonempty-secret",)
 CRED = ("cred",)
 CONFIG = ("config",)
 
@@ -116,6 +117,12 @@ def is_caller(o) -> bool:
     return bool(o) and o[0] == "caller" and (bool(o[1]) or o[2])
 
 
+def return_paths(origin):
+    if origin and origin[0] == "paths":
+        return origin[1]
+    return ((origin, frozenset()),)
+
+
 def join(a, b):
     if a is None or b is None:
         return None
@@ -123,6 +130,8 @@ def join(a, b):
         return b
     if b == NONE:
         return a
+    if "paths" in (a[0], b[0]):
+        return ("paths", tuple(dict.fromkeys((*return_paths(a), *return_paths(b)))))
     if a[0] == b[0] == "caller":
         return ("caller", a[1] | b[1], a[2] or b[2])
     if a[0] == b[0] and a[0] in ("callers", "params", "rowfield"):
@@ -154,7 +163,7 @@ def key_of(origin, field: str):
         return None
     if origin in (CRED, CONFIG):
         return origin
-    if origin == SECRET:
+    if origin in (SECRET, NONEMPTY_SECRET):
         return CRED if secret_column(field) else None
     if origin[0] == "params":
         return ("params", frozenset((p, field) for p in origin[1]))
@@ -387,3 +396,58 @@ class ConfigIndex:
     def boolean(self, name):
         cls, _, leaf = name.rpartition(".")
         return self.purity._field_type(cls, leaf) == ("val", "bool")
+
+
+def decrypts_argument(purity, ctx, name):
+    """Every non-empty result is the input or its Fernet plaintext.
+
+    An empty error sentinel is admissible only at a non-empty credential match.
+    Bind local receivers by their unique assignment, including typed key providers.
+    """
+    fernet = {("ext", "cryptography.fernet.Fernet"), ("ext", "cryptography.fernet.MultiFernet")}
+    if [kind for kind, _ in ctx.bindings.get(name, ())] != ["param"]:
+        return False
+
+    def cipher(expr):
+        if isinstance(expr, ast.Name):
+            bindings = ctx.bindings.get(expr.id, ())
+            if len(bindings) != 1 or bindings[0][0] != "assign":
+                return False
+            expr = bindings[0][1][0]
+        if not isinstance(expr, ast.Call):
+            return False
+        if purity.identity(ctx, expr.func) in fernet:
+            return True
+        targets = purity.dispatch_targets(ctx, expr) or []
+        for module, fn, _ in targets:
+            if fn.decorator_list or fn.returns is None:
+                return False
+            types = [fn.returns]
+            while types:
+                typ = types.pop()
+                if isinstance(typ, ast.BinOp) and isinstance(typ.op, ast.BitOr):
+                    types.extend((typ.left, typ.right))
+                elif purity.identity(purity.module_ctx(module), typ) not in fernet:
+                    return False
+        return bool(targets)
+
+    def input_value(expr):
+        if (isinstance(expr, ast.Call) and not expr.args and not expr.keywords
+                and isinstance(expr.func, ast.Attribute) and expr.func.attr == "encode"):
+            expr = expr.func.value
+        return isinstance(expr, ast.Name) and expr.id == name
+
+    def derived(expr):
+        if isinstance(expr, ast.Constant):
+            return expr.value == ""
+        if isinstance(expr, ast.Name):
+            return expr.id == name
+        if (isinstance(expr, ast.Call) and not expr.args and not expr.keywords
+                and isinstance(expr.func, ast.Attribute) and expr.func.attr == "decode"):
+            expr = expr.func.value
+        return (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                and expr.func.attr == "decrypt" and len(expr.args) == 1 and not expr.keywords
+                and input_value(expr.args[0]) and cipher(expr.func.value))
+
+    returns = [n for n in ast.walk(ctx.fn) if isinstance(n, ast.Return)]
+    return bool(returns) and all(derived(r.value) for r in returns)
