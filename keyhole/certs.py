@@ -75,13 +75,18 @@ def _verify(p, data, registry, db_stack_symbols):
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("site", "kind")):
             objections.append("invalid hole proposal")
             continue
-        key = row["site"], row["kind"]
+        proposal = row.get("discharge")
+        if proposal is None:
+            continue
+        key = (row["site"], row["kind"], row["expr"]) if isinstance(row.get("expr"), str) else (row["site"], row["kind"])
         if key in proposals:
             objections.append(f"duplicate proposal at {key[0]}")
-        proposals[key] = row.get("discharge")
+        proposals[key] = proposal
     evidence = _HubEvidence(p, symbol, live, proposals, registry, objections)
     for hole in live:
-        proposal = proposals.get((hole.site, hole.kind))
+        proposal = proposals.get((hole.site, hole.kind, hole.expr))
+        if proposal is None:
+            proposal = proposals.get((hole.site, hole.kind))
         state, reason = evidence.evaluate(hole)
         row = dict(hole.packet(), state=state, reason=reason)
         if proposal is not None:
@@ -115,7 +120,9 @@ class _HubEvidence:
             return self.results[hole]
         if hole not in self.holes or hole in self.active:
             return "REFUTED", "unproven or circular discharge dependency"
-        proposal = self.proposals.get((hole.site, hole.kind))
+        proposal = self.proposals.get((hole.site, hole.kind, hole.expr))
+        if proposal is None:
+            proposal = self.proposals.get((hole.site, hole.kind))
         if hole.kind == "db_kernel":
             return "REFUTED", "database kernel"
         if proposal is None:
@@ -135,7 +142,8 @@ class _HubEvidence:
             if hole.kind == "dynamic_attr_call":
                 ctx, node = discharge._site(self.purity, hole)
                 if self.purity.etype(ctx, node.func.args[0]) == ("logger",):
-                    if self.proposals.get((hole.site, hole.kind)) == {"use": "all_members_free"}:
+                    prop = self.proposals.get((hole.site, hole.kind, hole.expr)) or self.proposals.get((hole.site, hole.kind))
+                    if prop == {"use": "all_members_free"}:
                         continue
             state, reason = self.evaluate(hole)
             if state != "VERIFIED":
