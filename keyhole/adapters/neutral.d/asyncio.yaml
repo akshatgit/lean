@@ -1,0 +1,24 @@
+schema: 1
+dist: asyncio
+verified:
+  python_version: '3.11'
+  closure_sha256: 06ef069cd4dfd9d2a91405d516f3e6ef351542e96e9863751c2ccc85b0fabbb6
+  rules:
+  - L1
+  - L2
+  - L3
+  - L4
+  - L5
+  - L6
+provenance: derived
+symbols:
+- symbol: asyncio.queues.Queue.empty
+  kind: method
+  effect: none
+  callbacks: []
+  parameters: []
+- symbol: asyncio.queues.Queue.qsize
+  kind: method
+  effect: none
+  callbacks: []
+  parameters: []

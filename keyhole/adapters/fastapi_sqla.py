@@ -157,7 +157,8 @@ class _RepoIndex:
     """Cross-file aliases, imports, and functions used by the adapter."""
 
     def __init__(self, repo: Path, parsed: list[tuple[Path, ast.AST]], models: set[str], policy=None,
-                 assumptions=None):
+                 assumptions=None, python_exe=None):
+        self.python_exe = python_exe
         self.repo = repo
         self.models = models
         self.modules: dict[str, tuple[Path, ast.AST]] = {}
@@ -168,9 +169,14 @@ class _RepoIndex:
         self.classes: set[str] = set()
         self.guard_sources = {}
         self.summary_cache: dict[tuple, _HelperAnalysis] = {}
+        self.depth_truncated_summary_cache: dict[tuple, _HelperAnalysis] = {}
+        self.cycle_truncated_summary_cache: dict[tuple, _HelperAnalysis] = {}
         self.pure_cycles: dict[ast.AST, str | None] = {}
+        self.function_syntax = {}
         self.query_candidates: dict[ast.AST, bool] = {}
         self.dep_cache: dict[tuple, _DepAnalysis] = {}
+        self.depth_truncated_dep_cache: dict[tuple, _DepAnalysis] = {}
+        self.cycle_truncated_dep_cache: dict[tuple, _DepAnalysis] = {}
         self.relevance_cache: dict[str, bool] = {}
         self.global_types: dict[tuple[str, str], str] = {}
         self.policy = policy
@@ -643,6 +649,10 @@ class _HelperAnalysis:
     # Origin (provenance module) of the value every non-None return path hands back.
     returned_origin: object = None
     visited_functions: frozenset[str] = frozenset()
+    hit_depth_limit: bool = False
+    hit_cycle: bool = False
+    cycle_cut_targets: frozenset[str] = frozenset()
+    required_depth: int = 0
 
 
 @dataclass(frozen=True)
@@ -662,6 +672,10 @@ class _DepAnalysis:
     lookup_identity: bool
     depth_extended: bool
     visited_functions: frozenset[str]
+    hit_depth_limit: bool = False
+    hit_cycle: bool = False
+    cycle_cut_targets: frozenset[str] = frozenset()
+    required_depth: int = 0
 
 
 def _origin_effect_ids(origin):
@@ -762,19 +776,13 @@ class FastAPISQLAlchemyAdapter:
         for p in _python_files(repo, include_tests=include_tests):
             parsed.append((p, ast.parse(p.read_bytes(), filename=str(p))))
         models = find_models(t for _, t in parsed)
-        index = _RepoIndex(repo, parsed, models, policy, assumptions)
+        index = _RepoIndex(repo, parsed, models, policy, assumptions, pyright_python)
         if bindings:
             from .registry import load_bindings
             index.registry.bindings = load_bindings(index, bindings)
         if pyright:
             from .receiver_types import probe
-            first = self._extract_routes(repo, parsed, models, summaries, policy, index)
-            types = probe(index, first, pyright, pyright_python)
-            # Rebuild inference caches before interpreting new type evidence.
-            index = _RepoIndex(repo, parsed, models, policy, assumptions)
-            index.purity.receiver_types = types
-            if bindings:
-                index.registry.bindings = load_bindings(index, bindings)
+            index.purity.receiver_types = probe(index, [], pyright, pyright_python)
         return self._extract_routes(repo, parsed, models, summaries, policy, index)
 
     def _extract_routes(self, repo, parsed, models, summaries, policy, index):
@@ -860,6 +868,23 @@ class _Unsupported(Exception):
     pass
 
 
+class _FunctionSyntax:
+    """Immutable syntax reused when a function is analyzed under different caller roles."""
+
+    def __init__(self, fn):
+        nodes = list(ast.walk(fn))
+        self.awaited = frozenset(id(n.value) for n in nodes if isinstance(n, ast.Await))
+        nested = (n for n in nodes if n is not fn and isinstance(
+            n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)))
+        self.nested = frozenset(id(n) for scope in nested for n in ast.walk(scope))
+        self.untrackable = frozenset(
+            name for stmt in fn.body for scope in ast.walk(stmt)
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+            for n in ast.walk(scope) if isinstance(n, (ast.Nonlocal, ast.Global)) for name in n.names)
+        self.has_walrus = any(isinstance(n, ast.NamedExpr) for n in nodes)
+        self.has_yield = any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in nodes)
+
+
 class _FunctionAnalyzer:
     def __init__(self, fn, models, summaries, file, method, route, *, index=None,
                  module="", policy=None, depth=0, call_stack=None, helper_mode=False,
@@ -871,9 +896,11 @@ class _FunctionAnalyzer:
         self.policy = policy
         self.hit_depth_limit = False
         self.hit_cycle = False
+        self.cycle_cut_targets = set()
         self.visited_functions = set()
         self.depth = depth
-        self.call_stack = set(call_stack or ())
+        self.call_stack = frozenset(call_stack or ())
+        self.max_checked_depth = depth
         self.helper_mode = helper_mode
         # FastAPI injects Depends(...) parameters for routes and for dependencies that are
         # themselves injected. A helper called with explicit arguments does NOT get them
@@ -945,7 +972,11 @@ class _FunctionAnalyzer:
         self.return_states: list[_AnalysisState] = []
         self.inside_with = False
         self._inlined_guard_calls = set()
-        self._awaited_calls = {id(n.value) for n in ast.walk(fn) if isinstance(n, ast.Await)}
+        syntax = index.function_syntax if index is not None else {}
+        if fn not in syntax:
+            syntax[fn] = _FunctionSyntax(fn)
+        self.syntax = syntax[fn]
+        self._awaited_calls = self.syntax.awaited
         self._try_throw_collectors: list[list[_AnalysisState]] = []
         self._next_effect_id = 0
         self._merged_effect_keys = set()
@@ -958,14 +989,7 @@ class _FunctionAnalyzer:
         # trusted first-order callable (or iterating it) may execute it.
         self._query_names: set[str] = set()
         # Names rebound from a nested function (nonlocal/global): never trackable.
-        self._untrackable: set[str] = {
-            name
-            for stmt in fn.body for outer in ast.walk(stmt)
-            if isinstance(outer, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
-            for inner in ast.walk(outer)
-            if isinstance(inner, (ast.Nonlocal, ast.Global))
-            for name in inner.names
-        }
+        self._untrackable = self.syntax.untrackable
 
     # ---------- entry ----------
     def run(self) -> air.Endpoint:
@@ -1013,11 +1037,8 @@ class _FunctionAnalyzer:
             self._restore(self._merge_states(terminal_states))
         self._finalize_returned_query()
         self._totality_sweep()
-        if self.index is not None and self.index.assumptions:
-            # Any type this function's analysis used that came from a `returns_type`
-            # assumption (which bodies were inlined, which calls were proven free).
-            for key in sorted(self._pctx().type_deps):
-                self._assume_entry_key(key)
+        if self.index is not None and (self.index.assumptions or self.index.purity.receiver_types):
+            self._assume_declared(self._pctx().type_deps)
         self._finalize_returned_row()
         self._finalize_returned_origin()
         for var, r in self.rows.items():
@@ -1183,8 +1204,7 @@ class _FunctionAnalyzer:
         env, keys = {}, {}
         # Bindings are collected over nested scopes too; only an assignment in this
         # function's own scope binds the name the test reads.
-        nested = {id(n) for d in ast.walk(self.fn) if d is not self.fn and isinstance(
-                  d, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)) for n in ast.walk(d)}
+        nested = self.syntax.nested
         for name in sorted({n.id for n in ast.walk(s.test) if isinstance(n, ast.Name)}):
             items = ctx.bindings.get(name, [])
             if len(items) != 1 or items[0][0] != "assign":
@@ -1247,8 +1267,11 @@ class _FunctionAnalyzer:
 
     def _assume_declared(self, deps):
         for key in deps:
+            if key.startswith("stub-drafted:"):
+                self._assume(key, "Effect freedom depends on a drafted library contract")
+                continue
             if key == "type:pyright":
-                self._assume(key, "Builtin receiver type inferred by Pyright")
+                self._assume(key, "Receiver type inferred by Pyright")
                 continue
             if key == "adapter:orm_session_only":
                 self._assume(key, "DB is reached only via the ORM session")
@@ -1722,6 +1745,7 @@ class _FunctionAnalyzer:
         return MAX_HELPER_DEPTH + (PRINCIPAL_CHAIN_EXTRA_DEPTH if self.principal_chain else 0)
 
     def _depth_exhausted(self) -> bool:
+        self.max_checked_depth = max(self.max_checked_depth, self.depth + 1)
         if self.depth < MAX_HELPER_DEPTH:
             return False
         if self.depth < self._max_depth():
@@ -1733,6 +1757,7 @@ class _FunctionAnalyzer:
         self.visited_functions.add(qualified)
         if qualified in self.call_stack:
             self.hit_cycle = True
+            self.cycle_cut_targets.add(qualified)
             return True
         if self._depth_exhausted():
             self.hit_depth_limit = True
@@ -1742,11 +1767,37 @@ class _FunctionAnalyzer:
     def _note_pure_cycle(self, ref, line):
         if ref is not None and (cycle := self.index.pure_cycle(ref)):
             self.hit_cycle = True
+            self.cycle_cut_targets.add(cycle)
             self._opaque(f"{cycle}(...)", "recursion_or_depth_limit", line, effects=False, target=cycle)
 
     def _inherit_limits(self, child):
+        self.max_checked_depth = max(self.max_checked_depth, self.depth + child.required_depth)
+        self.cycle_cut_targets.update(child.cycle_cut_targets)
         self.hit_cycle |= child.hit_cycle
         self.hit_depth_limit |= child.hit_depth_limit
+
+    def _cached_analysis(self, key, complete, depth_cut, cycle_cut):
+        # Extended principal budgets carry depth-specific provenance. Otherwise
+        # a complete summary can serve any caller with enough remaining budget.
+        complete_key = (*key, self.depth) if PRINCIPAL_CHAIN_EXTRA_DEPTH else key
+        value = complete.get(complete_key)
+        if (value is not None and (PRINCIPAL_CHAIN_EXTRA_DEPTH or
+                                   self.depth + value.required_depth <= MAX_HELPER_DEPTH)
+                and value.visited_functions.isdisjoint(self.call_stack)):
+            return value
+        value = depth_cut.get((key, self.depth))
+        if value is not None and value.visited_functions.isdisjoint(self.call_stack):
+            return value
+        return cycle_cut.get((key, self.depth, self.call_stack))
+
+    def _cache_analysis(self, value, key, complete, depth_cut, cycle_cut):
+        if value.hit_cycle:
+            cycle_cut[key, self.depth, self.call_stack] = value
+        elif value.hit_depth_limit:
+            depth_cut[key, self.depth] = value
+        else:
+            complete_key = (*key, self.depth) if PRINCIPAL_CHAIN_EXTRA_DEPTH else key
+            complete[complete_key] = value
 
     def _config_index(self):
         if self.index is None:
@@ -2097,7 +2148,7 @@ class _FunctionAnalyzer:
         return self._origin(value)
 
     def _finalize_returned_origin(self):
-        if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(self.fn)):
+        if self.syntax.has_yield:
             self.returned_origin = None
             return
         joined = prov.join_all(self.return_origins) if self.return_origins else None
@@ -2543,7 +2594,9 @@ class _FunctionAnalyzer:
         self.visited_functions.add(qualified)
         if qualified in self.call_stack or qualified in enclosing:
             self.hit_cycle = True
+            self.cycle_cut_targets.add(qualified)
             return None
+        self.max_checked_depth = max(self.max_checked_depth, self.depth + len(enclosing) + 1)
         if self.depth + len(enclosing) >= MAX_HELPER_DEPTH:
             self.hit_depth_limit = True
             return None
@@ -3123,9 +3176,10 @@ class _FunctionAnalyzer:
 
     def _stmt_inner(self, s):
         # A walrus anywhere in this statement rebinds its target to an unmodeled value.
-        for sub in ast.walk(s):
-            if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
-                self._kill(sub.target.id)
+        if self.syntax.has_walrus:
+            for sub in ast.walk(s):
+                if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                    self._kill(sub.target.id)
         if isinstance(s, ast.If):
             decided = self._binding_branch(s)
             if decided is not None:
@@ -3954,10 +4008,12 @@ class _FunctionAnalyzer:
                          self.rows[bound[name].id]["line"])))
             for name, role in roles if role.startswith("row:")))
         # A complete shallow summary may still exceed a deeper caller's remaining budget.
-        cache_key = (qualified, tuple(sorted(roles)), skip_first, seeds, self.principal_chain, self.depth)
-        analysis = self.index.summary_cache.get(cache_key)
+        cache_key = (qualified, tuple(sorted(roles)), skip_first, seeds, self.principal_chain)
+        caches = (self.index.summary_cache, self.index.depth_truncated_summary_cache,
+                  self.index.cycle_truncated_summary_cache)
+        analysis = self._cached_analysis(cache_key, *caches)
 
-        if analysis is None or not analysis.visited_functions.isdisjoint(self.call_stack):
+        if analysis is None:
             child = _FunctionAnalyzer(
                 ref.node, self.models, self.summaries, ref.file, "HELPER", qualified,
                 index=self.index, module=ref.module, policy=self.policy,
@@ -4007,16 +4063,16 @@ class _FunctionAnalyzer:
                 child.ep.effects, child.ep.opaque, child.ep.unmodeled_checks, child.returned_row,
                 row_guards, dict(child.ep.assumptions),
                 child.returned_query, frozenset(child.returned_models), child.ep.uses_assumed_guard,
-                child.returned_origin, frozenset(child.visited_functions),
+                child.returned_origin, frozenset(child.visited_functions), child.hit_depth_limit,
+                child.hit_cycle, frozenset(child.cycle_cut_targets), child.max_checked_depth - self.depth,
             )
             if child.depth_extended:
                 analysis.assumptions.setdefault(
                     "depth:principal-chain",
                     f"helpers below a principal dependency analyzed beyond depth {MAX_HELPER_DEPTH} "
                     f"(up to {MAX_HELPER_DEPTH + PRINCIPAL_CHAIN_EXTRA_DEPTH})")
-            self._inherit_limits(child)
-            if not child.hit_cycle and not child.hit_depth_limit:
-                self.index.summary_cache[cache_key] = analysis
+            self._cache_analysis(analysis, cache_key, *caches)
+        self._inherit_limits(analysis)
         self.visited_functions.update(analysis.visited_functions)
         return analysis, bound
 
@@ -4234,10 +4290,14 @@ class _FunctionAnalyzer:
                 self._note_pure_cycle(ref, line)
                 return  # unable to touch the database (given `deps`, if any)
 
-        dep_key = (qualified, as_principal, typed_resource, self.principal_chain, trusted, self.depth)
-        dep = self.index.dep_cache.get(dep_key)
-        if dep is None or not dep.visited_functions.isdisjoint(self.call_stack):
-            dep = self._dependency_summary(ref, qualified, as_principal, trusted, dep_key)
+        dep_key = (qualified, as_principal, typed_resource, self.principal_chain, trusted)
+        caches = (self.index.dep_cache, self.index.depth_truncated_dep_cache,
+                  self.index.cycle_truncated_dep_cache)
+        dep = self._cached_analysis(dep_key, *caches)
+        if dep is None:
+            dep = self._dependency_summary(ref, qualified, as_principal, trusted)
+            self._cache_analysis(dep, dep_key, *caches)
+        self._inherit_limits(dep)
         self.visited_functions.update(dep.visited_functions)
         if dep.depth_extended:
             self._assume("depth:principal-chain",
@@ -4372,7 +4432,7 @@ class _FunctionAnalyzer:
                          f"those reads are taken to fetch the caller")
         return eids
 
-    def _dependency_summary(self, ref, qualified, as_principal, trusted, dep_key):
+    def _dependency_summary(self, ref, qualified, as_principal, trusted):
         child = _FunctionAnalyzer(
             ref.node, self.models, self.summaries, ref.file, "DEPENDENCY", qualified,
             index=self.index, module=ref.module, policy=self.policy,
@@ -4384,7 +4444,6 @@ class _FunctionAnalyzer:
             child.db_vars.update({"self.session", "self.db"})
         child._signature()
         child._analyze_body()
-        self._inherit_limits(child)
         returned = child.returned_row
         lookup_identity = False
         returns = [node for node in ast.walk(ref.node) if isinstance(node, ast.Return)]
@@ -4409,9 +4468,9 @@ class _FunctionAnalyzer:
             header_only=(all(p.source == "header" for p in child.ep.params.values())
                          and not child.body_vars and not child.dependency_params and not child.principal_dependencies),
             depth_extended=child.depth_extended, lookup_identity=lookup_identity,
-            visited_functions=frozenset(child.visited_functions))
-        if not child.hit_depth_limit and not child.hit_cycle:
-            self.index.dep_cache[dep_key] = dep
+            visited_functions=frozenset(child.visited_functions), hit_cycle=child.hit_cycle,
+            hit_depth_limit=child.hit_depth_limit, cycle_cut_targets=frozenset(child.cycle_cut_targets),
+            required_depth=child.max_checked_depth - self.depth)
         return dep
 
     def _assumes_returned_identity(self, selector, id_attr, trusted, key_origin=None):

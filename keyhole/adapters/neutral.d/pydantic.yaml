@@ -1,0 +1,16 @@
+schema: 1
+dist: pydantic
+# The public class inherits this accessor from types._SecretField -> _SecretBase.
+# Its complete body returns self._secret_value. The public re-export is dynamic.
+verified:
+  python_version: "3.11"
+  dist_version: "2.13.4"
+  implementation: pydantic.types._SecretBase.get_secret_value
+  closure_sha256: bfbd0d92c801e14a096fada7c59cfb834dec5cd58057caa4594e3d0a9243fc87
+  rules: [L1, L2, L3, L4, L5, L6]
+provenance: reviewed
+symbols:
+  - symbol: pydantic.SecretStr.get_secret_value
+    kind: method
+    effect: none
+    callbacks: []

@@ -124,7 +124,7 @@ def check_endpoints(endpoints: list, policy: Policy) -> list:
         suppressions = sorted(key for key in res.provenance
                               if key.startswith(("ignore:", "declared-free:", "assume:")))
         profile_assumptions = [key for key in res.provenance
-                               if key.startswith(("binding:", "type:pyright"))]
+                               if key.startswith(("binding:", "type:pyright", "stub-drafted:"))]
         suppressions.extend(profile_assumptions)
         for j, e in enumerate(ep.effects):
             r = verdicts[f"{i}:{j}"]

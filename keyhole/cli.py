@@ -240,6 +240,11 @@ def cmd_validate_policy(args) -> int:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="keyhole", description="Lean-verified IDOR detector")
     sub = p.add_subparsers(dest="cmd", required=True)
+    derive = sub.add_parser("derive-stubs", help="verify external call contracts from installed source")
+    derive.add_argument("repo", type=Path)
+    derive.add_argument("--python", default=sys.executable)
+    derive.add_argument("--symbols", help="comma-separated qualified names")
+    derive.add_argument("--out", type=Path)
     snap = sub.add_parser("snapshot", help="record a startup registry profile")
     snap.add_argument("repo")
     snap.add_argument("--profile", required=True)
@@ -343,6 +348,23 @@ def main(argv=None) -> int:
         return summarize(args.repo, args.backend, backend, only=args.only, limit=args.limit,
                          refresh=args.refresh, dry_run=args.dry_run,
                          policy_path=args.policy, match=args.match, depth=args.depth)
+    if args.cmd == "derive-stubs":
+        from .closure import SourceClosure, write_rows
+        from .adapters.fastapi_sqla import FastAPISQLAlchemyAdapter, _module_name, _python_files
+        repo = args.repo.resolve()
+        packages = {_module_name(repo, path).split(".")[0] for path in _python_files(repo)}
+        if args.symbols:
+            symbols = [s.strip() for s in args.symbols.split(",")]
+        else:
+            endpoints = FastAPISQLAlchemyAdapter().extract(repo, load_summaries(repo), pyright_python=args.python)
+            symbols = {o.target for ep in endpoints for o in ep.opaque if o.may_have_effects
+                       and o.target and "." in o.target and all(p.isidentifier() for p in o.target.split("."))
+                       and o.target.split(".")[0] not in packages}
+        results = write_rows(SourceClosure(args.python, packages), symbols,
+                             args.out or repo / ".keyhole" / "neutral.d")
+        for row in results:
+            print(f"{row.symbol} {row.status}")
+        return int(any(r.status != "derived" for r in results))
     if args.cmd == "snapshot":
         from .snapshot import capture
         return capture(args)

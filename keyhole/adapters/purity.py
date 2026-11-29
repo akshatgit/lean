@@ -155,6 +155,8 @@ EXT_INSTANCE_TYPES = {
                "RedirectResponse", "StreamingResponse", "FileResponse", "ORJSONResponse")}
 MAPPING_TYPES = {"typing.Mapping", "collections.abc.Mapping", "starlette.datastructures.Headers",
                  "starlette.datastructures.QueryParams", "starlette.datastructures.ImmutableMultiDict"}
+MAPPING_TYPES |= {"typing.MutableMapping", "collections.abc.MutableMapping",
+                  "types.MappingProxyType", "starlette.datastructures.FormData"}
 MAPPING_METHODS = {"get", "keys", "items", "values", "__contains__"}
 MAPPING_DICT_BASES = {"dict", "typing.Dict", "typing.MutableMapping", "collections.abc.MutableMapping",
                       "collections.UserDict", "collections.defaultdict", "collections.OrderedDict",
@@ -389,6 +391,7 @@ class _Ctx:
 class Purity:
     def __init__(self, index, models: set[str], policy=None, assumptions=None):
         self.receiver_types = None
+        self.suppressed_lines = {}
         self.index = index
         self.models = models
         # keyhole.assumptions.yaml: bound by resolved identity, see `assumption_for`.
@@ -401,12 +404,18 @@ class Purity:
         # handles, live queries, tracked rows); set by `call_free` for one call.
         self._extra_dangerous: frozenset = frozenset()
         self.repo_tops = {name.split(".")[0] for name in index.modules}
+        from ..closure import load_rows
+        self.stubs = load_rows(index.repo, self.repo_tops, getattr(index, "python_exe", None))
+        self.stub_classes = {name for name, row in self.stubs.items() if row["kind"] == "class"}
+        self.stub_classes.update(name.rpartition(".")[0] for name, row in self.stubs.items()
+                                 if row["kind"] == "method")
         self.class_defs: dict[str, tuple[str, ast.ClassDef]] = {}
         self.module_bind_count: dict[tuple[str, str], int] = {}
         self.module_globals: dict[tuple[str, str], tuple] = {}
         self.toplevel_funcs: dict[str, tuple[str, ast.AST]] = {}
         self._ctx_cache: dict[int, _Ctx] = {}
         self._module_ctx: dict[str, _Ctx] = {}
+        self._class_bindings = {}
         # Every memoised "effect-free" verdict is stored WITH the declarations it rests
         # on: (free, frozenset of assumption ids).  A bare cached True would let a
         # user-declared irrelevance become an unlabelled "proof" for every caller.
@@ -436,6 +445,10 @@ class Purity:
                                       type_ignores=[])
                     self.type_imports.setdefault(module, {}).update(
                         index._imports(module, path, fake))
+        self.fact_identities = {}
+        self.fact_class_names = {}
+        for qualified in self.class_defs:
+            self.fact_class_names.setdefault(qualified.rsplit(".", 1)[-1], []).append(qualified)
         self.bases: dict[str, list] = {}
         self.subclasses: dict[str, set[str]] = {}
         for q, (module, node) in self.class_defs.items():
@@ -937,7 +950,7 @@ class Purity:
                 return ("val", name)
             if name in LOGGER_TYPES:
                 return ("logger",)
-            if name in EXT_INSTANCE_TYPES | APP_TYPES:
+            if name in EXT_INSTANCE_TYPES | APP_TYPES | self.stub_classes:
                 return ("extinst", name)
         return None
 
@@ -1104,7 +1117,16 @@ class Purity:
         return found[0] if found[0] != ("none",) else None
 
     def etype(self, ctx: _Ctx, e):
-        """Static type of a value expression, or None when unknown."""
+        native = self._native_type(ctx, e)
+        if native is not None or self.receiver_types is None:
+            return native
+        fact = self.receiver_types.get((ctx.module, getattr(e, "lineno", 0), getattr(e, "col_offset", -1)))
+        if fact is not None:
+            from .typefacts import inferred_type
+            return inferred_type(self, ctx, e, fact)
+        return None
+
+    def _native_type(self, ctx, e):
         if isinstance(e, ast.Await):
             return self._call_type(ctx, e.value, awaited=True) if isinstance(e.value, ast.Call) else None
         if isinstance(e, ast.Constant):
@@ -1178,7 +1200,7 @@ class Purity:
                 return None
             if base[0] == "extinst" and base[1] in REQUEST_TYPES and e.attr in REQUEST_CONTAINERS:
                 return REQUEST_CONTAINERS[e.attr]
-            if base[0] == "extinst" and e.attr in EXT_INSTANCE_DATA_ATTRS:
+            if base[0] == "extinst" and base[1] in EXT_INSTANCE_TYPES and e.attr in EXT_INSTANCE_DATA_ATTRS:
                 return ("val", "framework-data")
             if base == ("val", "pathlib.Path") and e.attr in ("parent",):
                 return base
@@ -1264,7 +1286,7 @@ class Purity:
                     return ("val", EXT_RETURNS[name])
                 if name in SQL_EXPR_FREE or name.startswith(SQL_PREFIXES):
                     return ("sqlexpr",)
-                if name in ROUTER_TYPES:
+                if name in ROUTER_TYPES | self.stub_classes:
                     return ("extinst", name)
                 return None
             if kind == "func":
@@ -1695,7 +1717,7 @@ class Purity:
         base = self.etype(ctx, target.value)
         if base is None:
             return False
-        if base[0] in ("val", "extinst", "logger"):
+        if base[0] in ("val", "logger") or (base[0] == "extinst" and base[1] in EXT_INSTANCE_TYPES | APP_TYPES):
             return True
         if base[0] == "inst":
             return not self._may_be_model_instance(base[1])
@@ -1878,45 +1900,36 @@ class Purity:
         if base_ident and base_ident[0] == "class":
             return self._class_method_free(base_ident[1], attr), False
         if base_ident and base_ident[0] == "builtin" and base_ident[1] in BUILTIN_VALUE_TYPES:
-            if self.receiver_types is not None:
+            if self.receiver_types is not None and call.args and self._native_type(ctx, call.args[0]) is None:
                 from .receiver_types import MUTATORS, private_literal
-                if attr in MUTATORS and (not call.args or not private_literal(ctx, call.args[0])):
+                if attr in MUTATORS and not private_literal(ctx, call.args[0], self):
                     return False, True
             # unbound method of a builtin type: dict.fromkeys, str.join, bytes.fromhex
             return self._kw_guard(ctx, call), True
         base = self.etype(ctx, func.value)
-        if self.receiver_types is not None:
-            from .receiver_types import PURE, MUTATORS, private_literal
-            receiver = func.value
-            inferred = self.receiver_types.get((ctx.module, getattr(receiver, "lineno", 0),
-                                                getattr(receiver, "col_offset", -1)))
-            if attr in MUTATORS and (inferred or (base and base[0] in {"val", "json_value"})):
-                if not private_literal(ctx, receiver):
-                    return False, True
-            if inferred and base is None and self._kw_guard(ctx, call):
-                modeled = attr in PURE[inferred] or (attr in MUTATORS and hasattr(getattr(_builtins, inferred), attr))
-                subclasses = self.subclasses.get(inferred, ())
-                overridden = any(self._methods(cls, attr) or self._class_dynamic([cls]) for sub in subclasses
-                                 for cls in {sub, *self._descendants(sub)})
-                if modeled and not overridden and inferred not in self.index.classes:
-                    self._note({"type:pyright"})
-                    return True, True
         if base is None:
             return False, False
+        return self._method_free(ctx, call, base)
+
+    def _method_free(self, ctx, call, base):
+        func = call.func
+        attr = func.attr
+        if base[0] == "union":
+            return all(self._method_free(ctx, call, member)[0] for member in base[1]), True
+        if (self.receiver_types is not None and base[0] in {"val", "json_value", "mapping"}
+                and self._native_type(ctx, func.value) is None):
+            from .receiver_types import MUTATORS, private_literal
+            if attr in MUTATORS and not private_literal(ctx, func.value, self):
+                return False, True
         if base[0] == "mapping":
             if attr not in MAPPING_METHODS or not self._kw_guard(ctx, call):
                 return False, True
-            bases = MAPPING_TYPES | (MAPPING_DICT_BASES if base[1] in {"typing.Mapping", "collections.abc.Mapping"} else set())
+            bases = set(MAPPING_TYPES)
+            if base[1] in {"typing.Mapping", "collections.abc.Mapping",
+                           "typing.MutableMapping", "collections.abc.MutableMapping"}:
+                bases.update(MAPPING_DICT_BASES)
             hooks = (attr, "__getattribute__", "__getitem__", "__missing__", "__iter__", "__len__")
-            for root in bases:
-                for sub in self.subclasses.get(root, ()):
-                    for other in [sub, *self._descendants(sub)]:
-                        for hook in hooks:
-                            for item in self._methods(other, hook):
-                                if not self.function_free(self.class_defs[other][0], item,
-                                                          self.class_defs[other][1].name):
-                                    return False, True
-            return True, True
+            return self._overrides_free(bases, hooks), True
         if base == ("json_value",):
             # The standard decoder yields exact builtin values. A missing
             # method raises; no application override can run on this receiver.
@@ -1934,24 +1947,48 @@ class Purity:
                 return True, True
             # A declared `dict`/`list`/... may hold a repository subclass (A1): every
             # override of this method in such a subclass must be effect-free too.
-            for sub in self.subclasses.get(base[1], ()):
-                for other in [sub, *self._descendants(sub)]:
-                    for item in self._methods(other, attr):
-                        if not self.function_free(self.class_defs[other][0], item,
-                                                  self.class_defs[other][1].name):
-                            return False, True
-            return True, True
+            hooks = {attr, "__getattribute__"}
+            if not hasattr(getattr(_builtins, base[1], None), attr):
+                hooks.add("__getattr__")
+            if base[1] == "dict":
+                hooks.update(("__getitem__", "__missing__"))
+            return self._overrides_free((base[1],), hooks), True
         if base[0] == "logger":
             return self._loggers_free() and self._kw_guard(ctx, call), True
         if base[0] == "sqlexpr":
             return self._kw_guard(ctx, call), True
         if base[0] == "extinst":
-            if base[1] in ROUTER_TYPES | APP_TYPES:
+            if self.subclasses.get(base[1]):
+                return False, True
+            row = self.stubs.get(base[1] + "." + attr) or self.stubs.get(base[1] + ".*")
+            if row and row["kind"] == "method":
+                return self._stub_free(ctx, call, row), True
+            if base[1] + "." + attr in EXT_FREE_EXACT:
+                return self._kw_guard(ctx, call), True
+            if base[1] not in EXT_INSTANCE_TYPES or base[1] in ROUTER_TYPES | APP_TYPES:
                 return False, True
             return self._kw_guard(ctx, call), True
         if base[0] == "inst":
             return self._inst_method_free(base[1], attr), False
         return False, False
+
+    def _overrides_free(self, roots, hooks):
+        for root in roots:
+            for cls in self._descendants(root):
+                module, node = self.class_defs[cls]
+                if cls not in self._class_bindings:
+                    self._class_bindings[cls] = _Ctx.class_scope(module, node).bindings
+                bindings = self._class_bindings[cls]
+                for hook in hooks:
+                    if hook not in bindings:
+                        continue
+                    if hook in {"__getattribute__", "__getattr__"}:
+                        return False  # a getter may return an arbitrary callable
+                    definitions = self._methods(cls, hook)
+                    if (len(bindings[hook]) != 1 or len(definitions) != 1
+                            or not self.function_free(module, definitions[0], node.name)):
+                        return False
+        return True
 
     def _loggers_free(self) -> bool:
         """A log call runs every installed handler/filter/formatter.  If the repository
@@ -1995,14 +2032,45 @@ class Purity:
                 return False
             if base[0] == "inst":
                 return not self._may_be_model_instance(base[1])
-            return base[0] in ("val", "extinst")
+            return base[0] == "val" or (base[0] == "extinst" and base[1] in EXT_INSTANCE_TYPES | APP_TYPES)
         if name not in FIRST_ORDER_BUILTINS:
             return False
         if name == "iter" and len(call.args) != 1:
             return False
         return self._kw_guard(ctx, call, allow_splat=name == "dict")
 
+    def _stub_free(self, ctx, call, row):
+        if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+            return False
+        values = dict(zip(row["parameters"], call.args))
+        values.update((kw.arg, kw.value) for kw in call.keywords)
+        callbacks = set()
+        for name in row.get("callbacks", []):
+            arg = values.get(name)
+            if arg is None or (ident := self.identity(ctx, arg)) and ident[0] == "localfn":
+                return False
+            if not self.callable_ref_free(ctx, arg):
+                return False
+            callbacks.add(arg)
+        guarded = ast.Call(func=call.func, args=[a for a in call.args if a not in callbacks],
+                           keywords=[k for k in call.keywords if k.value not in callbacks])
+        if self.irrelevance_refusal(ctx, guarded, row["symbol"], self._extra_dangerous):
+            return False
+        if row["effect"] == "orm_only":
+            plain = {("val", t) for t in ("str", "bytes", "bool", "int", "float")} | {("none",)}
+            if not self.orm_only or any(self.etype(ctx, arg) not in plain for arg in
+                                        [*guarded.args, *(kw.value for kw in guarded.keywords)]):
+                return False
+            self._note({"adapter:orm_session_only"})
+        if row["provenance"] == "drafted":
+            self._note({"stub-drafted:" + row["symbol"]})
+        return True
+
     def _ext_free(self, ctx: _Ctx, name: str, call: ast.Call) -> bool:
+        row = self.stubs.get(name)
+        if row:
+            # Unbound methods have a different receiver/argument layout.
+            return row["kind"] != "method" and self._stub_free(ctx, call, row)
         if name in NEUTRAL["select_builder"]:
             # Known entity and literal projections only. Execution and query
             # escapes are checked separately by the adapter and totality sweep.
@@ -2176,7 +2244,7 @@ class Purity:
             if base_ident and base_ident[0] == "class":
                 return f"{base_ident[1]}.{func.attr}"
             base = self.etype(ctx, func.value)
-            if base is not None and base[0] == "inst":
+            if base is not None and base[0] in {"inst", "extinst"}:
                 return f"{base[1]}.{func.attr}"
         return None
 

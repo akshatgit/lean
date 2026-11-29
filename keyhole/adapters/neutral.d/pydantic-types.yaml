@@ -1,0 +1,19 @@
+schema: 1
+dist: pydantic
+verified:
+  python_version: '3.11'
+  closure_sha256: e861c1b2b00711ba3d91b924e13230df5e92f6f0d4f86ba7d187e13e45a8fd74
+  rules:
+  - L1
+  - L2
+  - L3
+  - L4
+  - L5
+  - L6
+provenance: derived
+symbols:
+- symbol: pydantic.types.SecretStr.get_secret_value
+  kind: method
+  effect: none
+  callbacks: []
+  parameters: []
