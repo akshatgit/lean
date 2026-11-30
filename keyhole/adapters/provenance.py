@@ -503,13 +503,20 @@ class ConfigIndex:
             return None
         cls = typ[1]
         if cls not in self._containers:
-            members = (stmt for base in self.purity._hierarchy(cls) or ()
-                       for stmt in self.purity.class_defs[base][1].body)
-            names = {stmt.target.id for stmt in members
-                     if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)}
+            names = set()
             for base in self.purity._hierarchy(cls) or ():
-                names.update(stmt.name for stmt in self.purity.class_defs[base][1].body
-                             if isinstance(stmt, ast.FunctionDef) and stmt.decorator_list)
+                for stmt in self.purity.class_defs[base][1].body:
+                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                        names.add(stmt.target.id)
+                    elif isinstance(stmt, ast.FunctionDef):
+                        if stmt.decorator_list:
+                            names.add(stmt.name)
+                        if stmt.name == "__init__" and stmt.args.args:
+                            self_name = stmt.args.args[0].arg
+                            for node in ast.walk(stmt):
+                                if (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
+                                        and isinstance(node.value, ast.Name) and node.value.id == self_name):
+                                    names.add(node.attr)
             valid = self.settings - self.poisoned_classes
             self._containers[cls] = cls in valid or any(
                 (field := self._property_type(cls, name) or self.purity._field_type(cls, name))

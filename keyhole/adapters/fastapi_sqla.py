@@ -818,6 +818,7 @@ class _AnalysisState:
     config_aliases: dict = field(default_factory=dict)
     truthy_principal_fields: frozenset = frozenset()
     db_vars: frozenset = frozenset()
+    server_secret_verified: bool = False
 
 
 def falls_only_by_return(fn) -> bool:
@@ -1019,6 +1020,7 @@ class _FunctionAnalyzer:
         self.pruned_nodes = set()
         self.config_aliases = {}
         self.truthy_principal_fields = frozenset()
+        self.server_secret_verified = False
         self.values: dict[str, air.Term] = {}
         self.rows = {}            # var -> {"model", "selector", "guards", "line", "assumed_from"}
         self.creates = {}         # var -> {"model", "fields", "line"}
@@ -1706,6 +1708,7 @@ class _FunctionAnalyzer:
             dict(self.run_models), self.principal_rebound, self.global_assumed_from,
             dict(self.origins), list(self.facts), copy.deepcopy(self.resource_facts), self.config_pins,
             dict(self.config_aliases), self.truthy_principal_fields, frozenset(self.db_vars),
+            self.server_secret_verified,
         )
 
     def _restore(self, state: _AnalysisState):
@@ -1727,6 +1730,7 @@ class _FunctionAnalyzer:
         self.resource_facts = copy.deepcopy(state.resource_facts)
         self.config_aliases = dict(state.config_aliases)
         self.truthy_principal_fields = state.truthy_principal_fields
+        self.server_secret_verified = state.server_secret_verified
         self.config_pins = state.config_pins
         self.facts = list(state.facts)
 
@@ -1881,6 +1885,7 @@ class _FunctionAnalyzer:
         merged.facts = self._merge_facts([state.global_guards for state in states],
                                          [state.facts for state in states], conditions)
         merged.config_pins = frozenset.intersection(*(state.config_pins for state in states))
+        merged.server_secret_verified = all(state.server_secret_verified for state in states)
         merged.resource_facts = {}
         for resource in set().union(*(state.resource_facts for state in states)):
             facts = [state.resource_facts.get(resource, []) for state in states]
@@ -2039,8 +2044,13 @@ class _FunctionAnalyzer:
             self.returned_row = self._merge_row_bindings(rows, conditions)
 
     # ---------- value provenance: config keys and caller rows ----------
+    def _extra_depth(self) -> int:
+        if PRINCIPAL_CHAIN_EXTRA_DEPTH:
+            return PRINCIPAL_CHAIN_EXTRA_DEPTH
+        return 6 if self.index and self.index.auth_boundary == "isolate" else 0
+
     def _max_depth(self) -> int:
-        return MAX_HELPER_DEPTH + (PRINCIPAL_CHAIN_EXTRA_DEPTH if self.principal_chain else 0)
+        return MAX_HELPER_DEPTH + (self._extra_depth() if self.principal_chain else 0)
 
     def _depth_exhausted(self) -> bool:
         self.max_checked_depth = max(self.max_checked_depth, self.depth + 1)
@@ -2077,9 +2087,10 @@ class _FunctionAnalyzer:
     def _cached_analysis(self, key, complete, depth_cut, cycle_cut):
         # Extended principal budgets carry depth-specific provenance. Otherwise
         # a complete summary can serve any caller with enough remaining budget.
-        complete_key = (*key, self.depth) if PRINCIPAL_CHAIN_EXTRA_DEPTH else key
+        extra = self._extra_depth()
+        complete_key = (*key, self.depth) if extra else key
         value = complete.get(complete_key)
-        if (value is not None and (PRINCIPAL_CHAIN_EXTRA_DEPTH or
+        if (value is not None and (extra or
                                    self.depth + value.required_depth <= MAX_HELPER_DEPTH)
                 and value.visited_functions.isdisjoint(self.call_stack)):
             return value
@@ -2094,7 +2105,7 @@ class _FunctionAnalyzer:
         elif value.hit_depth_limit:
             depth_cut[key, self.depth] = value
         else:
-            complete_key = (*key, self.depth) if PRINCIPAL_CHAIN_EXTRA_DEPTH else key
+            complete_key = (*key, self.depth) if self._extra_depth() else key
             complete[complete_key] = value
 
     def _config_index(self):
@@ -2232,6 +2243,8 @@ class _FunctionAnalyzer:
                 return dict(base[2]).get(e.attr)
             if base in (prov.CRED, prov.CONFIG):
                 return base
+            if base in (prov.SECRET, prov.NONEMPTY_SECRET) and e.attr == "credentials":
+                return base
             return None
         if isinstance(e, ast.Subscript):
             base = self._origin(e.value, env, depth + 1)
@@ -2257,6 +2270,8 @@ class _FunctionAnalyzer:
                 for provided, stored in (origins, origins[::-1]):
                     if provided == prov.NONEMPTY_SECRET and stored and stored[0] == "stored-secret":
                         return ("credential-match", stored[1])
+                    if provided == prov.NONEMPTY_SECRET and stored == ("nonempty-server-secret",):
+                        return ("credential-match", ("server-secret",))
             return None
         if (self.principal_chain and len(e.args) == 1 and not e.keywords
                 and (_dotted(func) or "").rsplit(".", 1)[-1] == "decrypt_api_key"):
@@ -2264,6 +2279,10 @@ class _FunctionAnalyzer:
             if stored and stored[0] == "stored-secret" and self._verified_decrypt(e, ctx):
                 return stored
         if ident and ident[0] == "ext":
+            if (self.principal_chain and ident[1] in ("os.getenv", "os.environ.get")
+                    and len(e.args) == 1 and not e.keywords
+                    and isinstance(e.args[0], ast.Constant) and isinstance(e.args[0].value, str)):
+                return ("server-secret",)
             if ident[1] in prov.JWT_DECODERS:
                 return (prov.CRED if self._verified_jwt(e) and self._origin(e.args[0], env, depth + 1)
                         in (prov.CRED, prov.SECRET, prov.NONEMPTY_SECRET) else None)
@@ -2298,7 +2317,8 @@ class _FunctionAnalyzer:
                     return None
                 return receiver
             if func.attr == "encode" and not e.args and not e.keywords and (
-                    receiver == prov.NONEMPTY_SECRET or receiver[0] == "stored-secret"):
+                    receiver in (prov.NONEMPTY_SECRET, ("nonempty-server-secret",))
+                    or receiver[0] == "stored-secret"):
                 return receiver
             if func.attr == "encode" and all(isinstance(a, ast.Constant) for a in e.args) and not e.keywords:
                 return self._preserving(receiver)
@@ -2464,7 +2484,8 @@ class _FunctionAnalyzer:
             self.returned_origin = None
             return
         joined = prov.join_all(self.return_origins) if self.return_origins else None
-        self.returned_origin = None if joined == prov.NONE else joined
+        self.returned_origin = joined if (self.helper_mode and joined == prov.NONE) else (
+            None if joined == prov.NONE else joined)
         if self.principal_chain and any(state.config_pins or o and o[0] == "paths"
                                         for state, o in zip(self.return_states, self.return_origins)):
             paths = []
@@ -2557,7 +2578,9 @@ class _FunctionAnalyzer:
             implementation = (self._callable_dependency(dep_module, dep)
                               if dep and self.index and self.analyze_dependencies else None)
             if (implementation and implementation[0] in {"ext", "scheme"} and
-                    (not implementation[1].endswith(".APIKeyQuery") or arg.arg in CREDENTIAL_FIELDS)):
+                    (not implementation[1].endswith(".APIKeyQuery")
+                     or arg.arg in CREDENTIAL_FIELDS
+                     or self._api_key_query_is_credential(dep_module, dep))):
                 # FastAPI fills it from the request's credential (header, query, cookie).
                 self.secret_params.add(arg.arg)
             if dep and self.index is not None and self.index.assumptions:
@@ -2610,8 +2633,9 @@ class _FunctionAnalyzer:
                         if name and self.index.is_principal_dependency(name):
                             tail = wrapper.node.body[-1]
                             forwarded |= isinstance(tail, ast.Return) and isinstance(tail.value, ast.Name) and tail.value.id == formal.arg
-                if policy_dep or superuser_dep or forwarded or (
-                        token_match and not exclude_resource and self.principal is None):
+                is_security_scheme = bool(implementation and implementation[0] in {"ext", "scheme"})
+                if not is_security_scheme and (policy_dep or superuser_dep or forwarded or (
+                        token_match and not exclude_resource and self.principal is None)):
                     self.principal = arg.arg
                     self.ep.principal_binding = arg.arg
                     self.ep.principal_via = "dependency"
@@ -2654,6 +2678,28 @@ class _FunctionAnalyzer:
                     self.credential_params.add(arg.arg)
             else:
                 self.body_vars.add(arg.arg)
+
+    def _api_key_query_is_credential(self, dep_module, dep) -> bool:
+        """True when an APIKeyQuery(...) module binding declares a credential parameter name."""
+        from .auth_boundary import _credential_key
+        purity = self.index.purity
+        target = self.index.resolve_name(dep_module, dep)
+        owner, _, leaf = target.rpartition(".")
+        if not owner or not purity._unique(target):
+            return False
+        factory, _ = purity.module_globals.get((owner, leaf), (None, None))
+        if not isinstance(factory, ast.Call):
+            return False
+        name_expr = (factory.args[0] if factory.args else
+                     next((kw.value for kw in factory.keywords if kw.arg == "name"), None))
+        if isinstance(name_expr, ast.Name):
+            resolved = self.index.resolve_name(owner, name_expr.id)
+            r_owner, _, r_leaf = resolved.rpartition(".")
+            if r_owner and purity._unique(resolved):
+                val, _ = purity.module_globals.get((r_owner, r_leaf), (None, None))
+                if val is not None:
+                    name_expr = val
+        return _credential_key(name_expr)
 
     def _required_api_key_source(self, arg, default, dep_module, dep):
         """Recognize the required FastAPI credential extractor by binding identity."""
@@ -3519,8 +3565,16 @@ class _FunctionAnalyzer:
         origin = self._origin(expr)
         if isinstance(expr, ast.Name) and origin in (prov.SECRET, prov.CRED):
             self.origins[expr.id] = prov.NONEMPTY_SECRET
+        if isinstance(expr, ast.Name) and origin == ("server-secret",):
+            self.origins[expr.id] = ("nonempty-server-secret",)
         if origin and origin[0] == "credential-match":
             row = origin[1]
+            if row == ("server-secret",):
+                self.server_secret_verified = True
+                qualified = ".".join(filter(None, (self.module, self.owner_class, self.fn.name)))
+                self._assume(f"principal-cred-compare:{qualified}",
+                             f"{qualified} matched the non-empty credential to a server secret")
+                return
             current = self.origins.get(row[1])
             if current == row or (row[3] is None and current == ("caller", row[2], False)):
                 self.origins[row[1]] = ("matched-row", row)
@@ -3770,6 +3824,18 @@ class _FunctionAnalyzer:
                         if isinstance(item.optional_vars, ast.Name):
                             self.db_vars.add(item.optional_vars.id)
                     self._model_calls_in([item.context_expr], s.lineno)
+                # Stdlib non-suppressing context managers cannot swallow exceptions.
+                non_suppressing = bool(
+                    self.index and s.items and all(
+                        isinstance(item.context_expr, ast.Call)
+                        and self.index.purity.identity(self._pctx(), item.context_expr.func) in {
+                            ("ext", "warnings.catch_warnings"), ("ext", "contextlib.nullcontext"),
+                        }
+                        for item in s.items
+                    )
+                )
+                if non_suppressing:
+                    return self._block(s.body)
                 # __exit__ may suppress a denial and continue after this block.
                 enclosing_with, self.inside_with = self.inside_with, True
                 try:
@@ -4592,7 +4658,9 @@ class _FunctionAnalyzer:
             elif isinstance(actual, ast.Name) and actual.id == self.principal and not self.principal_rebound:
                 role = "principal"
             elif isinstance(actual, ast.Name) and actual.id in self.rows:
-                role = f"row:{self.rows[actual.id]['model']}"
+                prefix = ("cred-row" if self.principal_chain
+                          and self._row_field_origin(self._origin(actual)) == prov.CRED else "row")
+                role = f"{prefix}:{self.rows[actual.id]['model']}"
             elif isinstance(actual, ast.Name) and self._model_of(actual):
                 # the helper is parametric in the model: `fetch(session, Flow, ...)`
                 role = (f"column:{self.column_aliases[actual.id][0]}.{self.column_aliases[actual.id][1]}"
@@ -4613,7 +4681,7 @@ class _FunctionAnalyzer:
                          self.rows[bound[name].id]["guards"], self.rows[bound[name].id].get("facts"),
                          self.rows[bound[name].id].get("assumed_from"),
                          self.rows[bound[name].id]["line"])))
-            for name, role in roles if role.startswith("row:")))
+            for name, role in roles if role.startswith(("row:", "cred-row:"))))
         # A complete shallow summary may still exceed a deeper caller's remaining budget.
         services = {name: binding for name, actual in bound.items()
                     if (binding := self._initialized_service(actual))}
@@ -4661,7 +4729,7 @@ class _FunctionAnalyzer:
                     model, _, attr = role.split(":", 1)[1].partition(".")
                     child.column_aliases[name] = (model, attr)
                     child.ep.params.pop(name, None)
-                elif role.startswith("row:"):
+                elif role.startswith(("row:", "cred-row:")):
                     actual = bound[name]
                     source = self.rows[actual.id]
                     child.rows[name] = copy.deepcopy(source)
@@ -4669,6 +4737,8 @@ class _FunctionAnalyzer:
                     child.rows[name]["effect"] = None
                     child.rows[name]["effect_id"] = None
                     child.rows[name]["read_emitted"] = True
+                    if role.startswith("cred-row:"):
+                        child.origins[name] = prov.CRED
                     child.ep.params.pop(name, None)
                     seeded_guards[name] = copy.deepcopy(source.get("guards", []))
             child._analyze_body()
@@ -4783,7 +4853,8 @@ class _FunctionAnalyzer:
                 *self.global_guards,
                 *(self._substitute_pred(g, bound) for g in copied.guards),
             ]
-            copied._key_origin = self._resolve_key(getattr(effect, "_key_origin", None), bound)
+            key_origin = self._resolve_key(getattr(effect, "_key_origin", None), bound)
+            copied._key_origin = prov.CRED if self.server_secret_verified and key_origin == prov.CONFIG else key_origin
             self._register_config_params([copied.selector, *copied.guards])
             if scope and copied.kind == "read":
                 copied.guards.append(air.member(scope.claim["relation"], air.principal(self.policy.id_attr),
@@ -4830,7 +4901,7 @@ class _FunctionAnalyzer:
 
         if var != "_ret":
             mapped = self._map_origin(analysis.returned_origin, bound, effect_by_child_id)
-            if mapped is not None and mapped != prov.NONE:
+            if mapped is not None:
                 self.origins[var] = mapped
         if analysis.returned_row is not None and var != "_ret":
             row = copy.deepcopy(analysis.returned_row)
@@ -5204,7 +5275,7 @@ class _FunctionAnalyzer:
             or isinstance(n, ast.Attribute) and n.attr == "Optional" for n in ast.walk(annotation))
         dep = _DepAnalysis(
             optional=bool(optional), forwarded_verified=forwarded,
-            roles=tuple(role_facts(ref.node, child.principal)) if forwarded and not child.principal_rebound else (),
+            roles=tuple(role_facts(ref.node, child.principal, child)) if forwarded and not child.principal_rebound else (),
             world_pruned=tuple(child.ep.world_pruned), boundary_records=child.ep.boundary_records,
             auth_blockers=frozenset(child.ep.auth_blockers), effects=tuple(child.ep.effects), opaque=tuple(child.ep.opaque),
             unmodeled_checks=tuple(child.ep.unmodeled_checks), assumptions=dict(child.ep.assumptions),
@@ -5850,7 +5921,8 @@ class _FunctionAnalyzer:
         if not query.effect_emitted:
             effect = self._emit(query.terminal or "read", query.model, air.and_(*query.conds),
                                 list(self.global_guards), line)
-            effect._key_origin = prov.combine_keys(query.key_origins)
+            key_origin = prov.combine_keys(query.key_origins)
+            effect._key_origin = prov.CRED if self.server_secret_verified and key_origin == prov.CONFIG else key_origin
             return effect
 
     def _emit(self, kind, model, selector, guards, line, assumed_from=None, row=None):

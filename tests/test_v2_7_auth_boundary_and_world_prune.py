@@ -338,3 +338,165 @@ def test_internal_auth_opaque(tmp_path, operation, status):
     boundary = idx.auth_boundaries["app.get_user"]
     assert boundary.status == status and boundary.internal_opaques > 0, boundary
     assert (result.verdict == "safe_assumed") == (status == "ISOLATED")
+
+
+def test_oauth_scheme_named_with_auth_and_scope_app_and_headers(tmp_path):
+    source = """
+        from fastapi.security import OAuth2PasswordBearer, Security
+        def _extract_external(headers, cookies):
+            return headers.get("x-external") or cookies.get("ext")
+        def _cookie_name(base, req):
+            app = req.scope.get("app")
+            return f"{base}_{app}"
+        class CookieBearer(OAuth2PasswordBearer):
+            async def __call__(self, request: Request):
+                return request.cookies.get(_cookie_name("tok", request)) or _extract_external(request.headers, request.cookies)
+        oauth2_login = CookieBearer(tokenUrl="/login", auto_error=False)
+        def get_user(request: Request, token=Security(oauth2_login), db=Depends(get_db)):
+            _ = _extract_external(request.headers, request.cookies)
+            return db.exec(select(User).where(User.api_key == token)).first()
+    """
+    (result,), idx, _ = scan(tmp_path, dedent(source) + ROUTE.replace("get_active", "get_user"))
+    boundary = idx.auth_boundaries["app.get_user"]
+    assert boundary.status == "ISOLATED", boundary
+    assert result.verdict == "safe_assumed"
+
+
+@pytest.mark.parametrize("key_name,status", [
+    ('"x-api-key"', "ISOLATED"),
+    ('"item_id"', "REFUSED"),
+])
+def test_api_key_query_credential_name_alias(tmp_path, key_name, status):
+    source = f"""
+        from fastapi import Security
+        from fastapi.security import APIKeyQuery
+        KEY_NAME = {key_name}
+        api_key_query = APIKeyQuery(name=KEY_NAME, auto_error=False)
+        api_key_header = APIKeyHeader(name="x-api-key", auto_error=False)
+        def get_user(query_param=Security(api_key_query), header_param=Security(api_key_header), db=Depends(get_db)):
+            key = query_param or header_param
+            return db.exec(select(User).where(User.api_key == key)).first()
+    """
+    _, idx, _ = scan(tmp_path, dedent(source) + ROUTE.replace("get_active", "get_user"))
+    assert idx.auth_boundaries["app.get_user"].status == status, idx.auth_boundaries["app.get_user"]
+
+
+def test_jwt_decode_inside_warnings_catch_warnings(tmp_path):
+    source = """
+        import jwt, warnings
+        def get_user(token=Depends(scheme), db=Depends(get_db)):
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    payload = jwt.decode(token, "secret", algorithms=["HS256"])
+                uid = payload.get("sub")
+            except Exception as exc:
+                raise HTTPException(401) from exc
+            return db.get(User, uid)
+    """
+    (result,), idx, _ = scan(tmp_path, dedent(source) + ROUTE.replace("get_active", "get_user"))
+    assert idx.auth_boundaries["app.get_user"].status == "ISOLATED", idx.auth_boundaries["app.get_user"]
+    assert result.verdict == "safe_assumed"
+
+
+@pytest.mark.parametrize("verified,status", [
+    (True, "ISOLATED"),
+    (False, "REFUSED"),
+])
+def test_env_secret_compare_digest_vs_unauthenticated_superuser_fallback(tmp_path, verified, status):
+    check = (
+        '    env_key = os.getenv("APP_API_KEY")\n'
+        '    if not env_key:\n'
+        '        raise HTTPException(401)\n'
+        '    if not secrets.compare_digest(key.encode(), env_key.encode()):\n'
+        '        raise HTTPException(401)\n'
+    ) if verified else ""
+    source = (
+        "import os, secrets\n"
+        "from fastapi import HTTPException\n"
+        "class EnvAuthSettings(BaseSettings):\n"
+        "    SUPERUSER: str = 'admin'\n"
+        "class SettingsHolder:\n"
+        "    auth_settings: EnvAuthSettings\n"
+        "def get_holder() -> SettingsHolder:\n"
+        "    return SettingsHolder()\n"
+        "def lookup_superuser(db, holder):\n"
+        "    return db.exec(select(User).where(User.id == holder.auth_settings.SUPERUSER)).first()\n"
+        "def get_user(key=Depends(scheme), db=Depends(get_db)):\n"
+        "    if not key:\n"
+        "        raise HTTPException(401)\n"
+        f"{check}"
+        "    holder = get_holder()\n"
+        "    return lookup_superuser(db, holder)\n"
+    )
+    _, idx, _ = scan(tmp_path, source + ROUTE.replace("get_active", "get_user"))
+    assert idx.auth_boundaries["app.get_user"].status == status, idx.auth_boundaries["app.get_user"]
+
+
+def test_http_bearer_credentials_attribute_origin(tmp_path):
+    source = """
+        import jwt
+        from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+        bearer = HTTPBearer(auto_error=False)
+        def get_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db=Depends(get_db)):
+            payload = jwt.decode(creds.credentials, "secret", algorithms=["HS256"])
+            return db.get(User, payload["sub"])
+    """
+    (result,), idx, _ = scan(tmp_path, dedent(source) + ROUTE.replace("get_active", "get_user"))
+    assert idx.auth_boundaries["app.get_user"].status == "ISOLATED", idx.auth_boundaries["app.get_user"]
+    assert result.verdict == "safe_assumed"
+
+
+def test_delegated_wrapper_role_facts_and_forwarded_principal(tmp_path):
+    source = """
+        from fastapi import HTTPException
+        class AuthSvc:
+            async def check_superuser(self, current_user: User) -> User | None:
+                if not current_user.is_active or not current_user.is_superuser:
+                    return None
+                return current_user
+        def _svc() -> AuthSvc:
+            return AuthSvc()
+        async def get_active(user: User = Depends(get_user)):
+            result = await _svc().check_superuser(user)
+            if result is None:
+                raise HTTPException(403)
+            return result
+        @app.get("/admin/docs")
+        def admin_docs(user: User = Depends(get_active), db=Depends(get_db)):
+            return db.exec(select(Doc)).all()
+    """
+    (result,), idx, _ = scan(tmp_path, PROVIDER + dedent(source), rule="principal.is_superuser == 'true'")
+    assert idx.auth_boundaries["app.get_active"].status == "ISOLATED", idx.auth_boundaries["app.get_active"]
+    assert result.verdict == "safe_assumed", result.verdict
+
+
+@pytest.mark.parametrize("world,status", [
+    ({"app.ExtendedAuthSettings.AUTO_LOGIN": "false", "app.ExtendedAuthSettings.EXTERNAL_AUTH_ENABLED": "false"}, "CONDITIONAL"),
+    ({"app.ExtendedAuthSettings.AUTO_LOGIN": "true", "app.ExtendedAuthSettings.EXTERNAL_AUTH_ENABLED": "false"}, "REFUSED"),
+])
+def test_world_pruned_external_helper_and_multiflag_conjunction(tmp_path, world, status):
+    source = """
+        from fastapi import HTTPException
+        class ExtendedAuthSettings(BaseSettings):
+            EXTERNAL_AUTH_ENABLED: bool = False
+            AUTO_LOGIN: bool = False
+            skip_auth_auto_login: bool = False
+            SUPERUSER: str = "admin"
+        ext_settings = ExtendedAuthSettings()
+        def try_external(db):
+            if not ext_settings.EXTERNAL_AUTH_ENABLED:
+                return None
+            return db.exec(select(User)).first()
+        def get_user(token=Depends(scheme), db=Depends(get_db)):
+            if token:
+                return db.exec(select(User).where(User.api_key == token)).first()
+            ext = try_external(db)
+            if ext is not None:
+                return ext
+            if ext_settings.AUTO_LOGIN and ext_settings.skip_auth_auto_login:
+                return db.exec(select(User).where(User.id == ext_settings.SUPERUSER)).first()
+            raise HTTPException(401)
+    """
+    _, idx, _ = scan(tmp_path, dedent(source) + ROUTE.replace("get_active", "get_user"), world=world)
+    assert idx.auth_boundaries["app.get_user"].status == status, idx.auth_boundaries["app.get_user"]

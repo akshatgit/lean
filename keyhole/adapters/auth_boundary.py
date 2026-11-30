@@ -64,12 +64,22 @@ def _request_input(fn, name, analyzer, ref, *, scheme=False, seen=frozenset()):
             return True
         access = parents.get(attr)
         if attr.attr in {"headers", "query_params", "cookies"}:
-            container = scheme and attr.attr in {"headers", "cookies"}
-            if isinstance(access, ast.Subscript) and (container or _credential_key(access.slice)):
+            if attr.attr in {"headers", "cookies"}:
+                continue
+            if isinstance(access, ast.Subscript) and _credential_key(access.slice):
                 continue
             call = parents.get(access)
             if (isinstance(access, ast.Attribute) and access.attr == "get" and isinstance(call, ast.Call)
-                    and len(call.args) == 1 and not call.keywords and (container or _credential_key(call.args[0]))):
+                    and len(call.args) == 1 and not call.keywords and _credential_key(call.args[0])):
+                continue
+        if scheme and attr.attr == "scope":
+            call = parents.get(access)
+            if (isinstance(access, ast.Subscript) and isinstance(access.slice, ast.Constant)
+                    and access.slice.value == "app"):
+                continue
+            if (isinstance(access, ast.Attribute) and access.attr == "get" and isinstance(call, ast.Call)
+                    and len(call.args) == 1 and not call.keywords and isinstance(call.args[0], ast.Constant)
+                    and call.args[0].value == "app"):
                 continue
         path = (attr.attr == "url" and isinstance(access, ast.Attribute) and access.attr == "path"
                 or attr.attr == "scope" and isinstance(access, ast.Subscript)
@@ -135,18 +145,12 @@ def _constant_key(pred):
     return any("field" in t for t in terms) and any("const" in t for t in terms)
 
 
-def role_facts(fn, principal):
-    # A top-level raise-unless followed immediately by forwarding the same
-    # principal. Earlier returns or intervening mutations defeat dominance.
-    if not principal or len(fn.body) < 2:
-        return []
-    guard, ret = fn.body[-2:]
-    if (not isinstance(ret, ast.Return) or not isinstance(ret.value, ast.Name) or ret.value.id != principal
-            or not isinstance(guard, ast.If) or guard.orelse or len(guard.body) != 1
-            or not isinstance(guard.body[0], ast.Raise)
-            or any(isinstance(n, ast.Return) for s in fn.body[:-2] for n in ast.walk(s))):
-        return []
-    test = guard.test
+def _guard_role_facts(test, principal):
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+        out = []
+        for value in test.values:
+            out.extend(_guard_role_facts(value, principal))
+        return out
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         attr, val = test.operand, True
     elif (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.NotEq)
@@ -157,6 +161,64 @@ def role_facts(fn, principal):
     if isinstance(attr, ast.Attribute) and isinstance(attr.value, ast.Name) and attr.value.id == principal:
         return [air.Fact(True, air.eq(air.principal(attr.attr), air.const(val)))]
     return []
+
+
+def role_facts(fn, principal, analyzer=None):
+    # A top-level raise-unless followed immediately by forwarding the same
+    # principal. Earlier returns or intervening mutations defeat dominance.
+    if not principal or len(fn.body) < 2:
+        return []
+    guard, ret = fn.body[-2:]
+    if (isinstance(ret, ast.Return) and isinstance(ret.value, ast.Name) and ret.value.id == principal
+            and isinstance(guard, ast.If) and not guard.orelse and len(guard.body) == 1
+            and isinstance(guard.body[0], ast.Raise)
+            and not any(isinstance(n, ast.Return) for s in fn.body[:-2] for n in ast.walk(s))):
+        return _guard_role_facts(guard.test, principal)
+    # Thin wrapper delegating the role check to a single resolved helper:
+    # `res = [await] svc.check(principal); if res is None: raise ...; return res`
+    if (analyzer is None or analyzer.index is None or len(fn.body) < 3
+            or any(isinstance(n, ast.Return) for s in fn.body[:-3] for n in ast.walk(s))):
+        return []
+    assign, check, ret = fn.body[-3:]
+    if not (isinstance(assign, ast.Assign) and len(assign.targets) == 1 and isinstance(assign.targets[0], ast.Name)
+            and isinstance(ret, ast.Return) and isinstance(ret.value, ast.Name)
+            and ret.value.id == assign.targets[0].id
+            and isinstance(check, ast.If) and not check.orelse and len(check.body) == 1
+            and isinstance(check.body[0], ast.Raise)
+            and isinstance(check.test, ast.Compare) and len(check.test.ops) == 1
+            and isinstance(check.test.ops[0], ast.Is)
+            and isinstance(check.test.left, ast.Name) and check.test.left.id == assign.targets[0].id
+            and isinstance(check.test.comparators[0], ast.Constant) and check.test.comparators[0].value is None):
+        return []
+    call = assign.value.value if isinstance(assign.value, ast.Await) else assign.value
+    if not isinstance(call, ast.Call) or call.keywords or len(call.args) != 1:
+        return []
+    if not (isinstance(call.args[0], ast.Name) and call.args[0].id == principal):
+        return []
+    ctx = analyzer._pctx()
+    targets = analyzer.index.purity.dispatch_targets(ctx, call) or []
+    if not targets and isinstance(call.func, ast.Attribute):
+        reg = analyzer.index.registry.receiver(ctx, call.func.value)
+        if reg and len(reg[1]) == 1:
+            targets = analyzer.index.purity._method_defs(reg[1][0], call.func.attr, exact=bool(reg[2])) or []
+    if len(targets) != 1:
+        return []
+    _, helper_fn, owner = targets[0]
+    pos = [*helper_fn.args.posonlyargs, *helper_fn.args.args]
+    formal_args = pos[1:] if owner else pos
+    if len(formal_args) != 1 or len(helper_fn.body) < 2:
+        return []
+    formal = formal_args[0].arg
+    first, last = helper_fn.body[0], helper_fn.body[-1]
+    if not (isinstance(first, ast.If) and not first.orelse and len(first.body) == 1
+            and isinstance(first.body[0], ast.Return)
+            and isinstance(first.body[0].value, ast.Constant) and first.body[0].value.value is None
+            and isinstance(last, ast.Return) and isinstance(last.value, ast.Name) and last.value.id == formal
+            and not any(isinstance(n, ast.Return) for s in helper_fn.body[1:-1] for n in ast.walk(s))
+            and not any(isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id == formal
+                        for s in helper_fn.body for n in ast.walk(s))):
+        return []
+    return _guard_role_facts(first.test, formal)
 
 
 def build(analyzer, ref, qualified, dep, trusted):
@@ -186,7 +248,7 @@ def build(analyzer, ref, qualified, dep, trusted):
         if prov.is_caller(origin):
             ids, forwarded = origin[1:]
             if ((ids and (not forwarded or dep.forwarded_verified) and all(origins.get(i) == prov.CRED for i in ids))
-                    or (not ids and forwarded and dep.forwards_principal and dep.forwarded_verified)):
+                    or (not ids and forwarded and dep.forwarded_verified)):
                 continue
         if path:
             # A conjunction is excluded by one opposite pin. Do not invent an
@@ -201,6 +263,17 @@ def build(analyzer, ref, qualified, dep, trusted):
                 if analyzer.index.world.get(flag) == required:
                     continue
                 weak |= analyzer.index.world.get(flag) in {"false", "true"}
+            else:
+                excluded = [(flag, "false" if active else "true") for flag, active in path
+                            if analyzer.index.world.get(flag) == ("false" if active else "true")]
+                if excluded:
+                    for flag, required in excluded:
+                        pins.discard((flag, "true" if required == "false" else "false"))
+                        pins.add((flag, required))
+                    continue
+                if all(analyzer.index.world.get(flag) == ("true" if active else "false")
+                       for flag, active in path):
+                    weak = True
 
         reasons.add("return path lacks verified credentials")
     internal = [o for o in dep.opaque if o.may_have_effects]
