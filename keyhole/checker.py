@@ -66,6 +66,9 @@ class EndpointResult:
     provenance: dict = field(default_factory=dict)
     verdict: str = "safe"
     world: dict[str, str] = field(default_factory=dict)
+    authz_status: str = "no_modeled_effects"
+    coverage_status: str = "complete"
+    effect_opaque_count: int = 0
 
 
 CONFIG_ASSUMPTION = ("{key} is server configuration (a settings field), assumed operator-controlled "
@@ -152,6 +155,7 @@ def check_endpoints(endpoints: list, policy: Policy, *, world: dict[str, str] | 
     results = []
     for i, ep in enumerate(endpoints):
         res = EndpointResult(ep)
+        res.world.update((k, v) for k, v, _ in ep.world_pruned)
         res.provenance = dict(ep.assumptions)
         for e in ep.effects:
             if e.assumed_from and not ep.assumptions:
@@ -224,12 +228,27 @@ def check_endpoints(endpoints: list, policy: Policy, *, world: dict[str, str] | 
                 blockers = sorted(set(blockers))
                 if blockers:
                     verdict = "possible_violation"
+            weak = sorted(k for k in ep.auth_blockers if k.startswith("auth-boundary-weak:"))
+            if weak and verdict in {"safe", "safe_assumed"}:
+                verdict = "possible_violation"
+                blockers.extend(weak)
             res.effects.append(EffectResult(
                 e, verdict, r.get("witness"), r.get("why"), blockers, flips
             ))
             if e.assumed_from:
                 res.assumptions.append(f"trusted helper/summary for {e.assumed_from} (not reviewed)")
         res.assumptions = sorted(set(res.assumptions) | set(res.provenance.values()))
+        res.effect_opaque_count = sum(o.may_have_effects for o in ep.opaque)
+        res.coverage_status = "partial" if res.effect_opaque_count else "complete"
+        issues = [er for er in res.effects if er.verdict not in ("safe", "safe_assumed")]
+        if any(er.verdict == "violation" for er in issues):
+            res.authz_status = "violation"
+        elif issues:
+            missing = all(er.verdict == "possible_violation" and
+                          (er.effect.resource, er.effect.kind) not in policy.rules for er in issues)
+            res.authz_status = "missing_policy" if missing else "possible_violation"
+        elif res.effects:
+            res.authz_status = "proved"
         res.verdict = _aggregate(res, ep)
         results.append(res)
     return results
@@ -248,7 +267,11 @@ def _aggregate(res: EndpointResult, ep: Endpoint) -> str:
     # that holds only because a call was declared irrelevant is not a clean result.
     # A REVIEWED assumption (digests over claim and target still match) has the standing
     # of a confirmed policy: it is recorded and shown, but it does not make a result amber.
-    unreviewed = [key for key in res.provenance if not key.startswith("reviewed:")]
+    unreviewed = [key for key in res.provenance if not key.startswith("reviewed:") or
+                  key.removeprefix("reviewed:").startswith(("auth-boundary:", "auth-boundary-inferred:",
+                                                            "config-world:"))]
+    if ep.auth_blockers and not any(er.verdict == "violation" for er in res.effects):
+        return "possible_violation"
     if not res.effects:
         if incomplete:
             return "unknown"
@@ -271,9 +294,18 @@ def summarize_config_invariants(results: list[EndpointResult]) -> list[dict]:
             for flip in effect.config_flips:
                 key = flip.flag, flip.safe_value, flip.unsafe_value
                 group = groups.setdefault(key, dict(flag=flip.flag, required_value=flip.safe_value,
-                    flip_value=flip.unsafe_value, endpoints=set(), effect_count=0,
+                    flip_value=flip.unsafe_value, kind="lean_flip", endpoints=set(), effect_count=0,
                     observed_value=flip.observed_value, status="unverified"))
                 group["endpoints"].add(res.endpoint.key)
+                group["effect_count"] += 1
+    for res in results:
+        for name, value, site in set(res.endpoint.world_pruned):
+            flip = {"true": "false", "false": "true"}.get(value, "<changed>")
+            group = groups.setdefault((name, value, flip), dict(flag=name, required_value=value,
+                flip_value=flip, kind="world_pruned", endpoints=set(), effect_count=0,
+                observed_value=value, status="ok"))
+            group["endpoints"].add(res.endpoint.key)
+            if group["kind"] == "world_pruned":
                 group["effect_count"] += 1
     for group in groups.values():
         group["endpoints"] = sorted(group["endpoints"])

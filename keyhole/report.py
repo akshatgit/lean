@@ -149,6 +149,27 @@ def describe_violation(ep: air.Endpoint, er) -> list:
     return lines
 
 
+def _authz_counts(results):
+    return dict(sorted(Counter(f"{r.authz_status}+{r.coverage_status}" for r in results).items()))
+
+
+def _boundaries(results):
+    records = {}
+    for result in results:
+        for provider, boundary in result.endpoint.boundary_records.items():
+            if provider not in records:
+                records[provider] = boundary.to_json()
+            row = records[provider]
+            if result.endpoint.key not in row["routes"]:
+                row["routes"].append(result.endpoint.key)
+    return [records[key] for key in sorted(records)]
+
+
+def _coverage_line(results):
+    return "Authorization and coverage: " + ", ".join(
+        f"{label} {n}" for label, n in _authz_counts(results).items())
+
+
 def text_report(results, policy, verbose: bool = False) -> str:
     out = [MODEL_TRUST_NOTICE, ""]
     if policy.metadata:
@@ -173,6 +194,12 @@ def text_report(results, policy, verbose: bool = False) -> str:
             out.append(f"    {kind}: {o.call} ({o.reason}, line {o.line})")
         for key in sorted(res.provenance):
             out.append(f"    assumes [{key}]: {res.provenance[key]}")
+    boundaries = _boundaries(results)
+    if boundaries:
+        out.extend(["", "Authentication boundaries", "  Provider | Status | Routes | Reasons"])
+        for b in boundaries:
+            out.append(f"  {b['provider']} | {b['status']} | {len(b['routes'])} | {', '.join(b['reasons'])}")
+    out.append(_coverage_line(results))
     invariants = summarize_config_invariants(results)
     if invariants:
         out.extend(["", "Security-critical configuration invariants",
@@ -583,6 +610,14 @@ def html_report(results, policy, title: str = "Keyhole security report") -> str:
         f"{incomplete} of {len(results)} endpoints ({unknown_rate:.1f}%) contain unmodeled operations. "
         "A Lean verdict proves the extracted AIR, not that extraction from the application was complete."
     )
+    boundary_section = ""
+    boundaries = _boundaries(results)
+    if boundaries:
+        rows = "".join("<tr>" + "".join(f"<td>{html.escape(str(cell))}</td>" for cell in
+                       (b["provider"], b["status"], len(b["routes"]), ", ".join(b["reasons"]))) + "</tr>"
+                       for b in boundaries)
+        boundary_section = ("<section><h2>Authentication boundaries</h2><table><tr><th>Provider</th>"
+                            "<th>Status</th><th>Routes</th><th>Reasons</th></tr>" + rows + "</table></section>")
     config_section = ""
     invariants = summarize_config_invariants(results)
     if invariants:
@@ -623,7 +658,7 @@ def html_report(results, policy, title: str = "Keyhole security report") -> str:
         f'<main><div class="notice"><strong>Coverage warning:</strong> {_h(notice)}</div>'
         f'<h2>Endpoint verdicts</h2><section class="summary">{metric_cards(metrics)}</section>'
         f'<h2>Access coverage</h2><section class="summary">{metric_cards(coverage_metrics)}</section>'
-        f"{config_section}{guide}"
+        f"<p>{html.escape(_coverage_line(results))}</p>{boundary_section}{config_section}{guide}"
         '<section class="toolbar" aria-label="Report filters">'
         '<input id="filter-search" type="search" placeholder="Search endpoint, file, or resource…">'
         '<select id="filter-verdict"><option value="">All results</option>'
@@ -708,6 +743,8 @@ def stats_report(results) -> str:
     return json.dumps({
         "endpoints": len(results),
         "verdict_counts": verdict_counts,
+        "by_authz_and_coverage": _authz_counts(results),
+        **({"auth_boundaries": b} if (b := _boundaries(results)) else {}),
         "config_invariants": summarize_config_invariants(results),
         "modeled_accesses": _access_stats(results),
         "unknown_causes": {

@@ -40,13 +40,15 @@ def _load(args):
             repo,
             summaries,
             include_tests=getattr(args, "include_tests", False),
-            policy=policy,
+            policy=policy, world=_world_options(args),
+            auth_boundary=getattr(args, "auth_boundary", None) or policy.auth_boundary,
             assumptions=assumptions,
             **{k: getattr(args, k) for k in ("bindings", "pyright", "pyright_python", "certs") if getattr(args, k, None) is not None},
         )
     except SyntaxError as exc:
         raise SystemExit(f"Cannot parse {exc.filename}:{exc.lineno} with Python "
                          f"{sys.version_info.major}.{sys.version_info.minor}: {exc.msg}") from exc
+    args._resolved_world = adapter.last_index.world
     args._adapter, args._assumptions = adapter, assumptions
     return repo, policy, endpoints
 
@@ -67,23 +69,24 @@ def _assumptions(args, repo):
 def _analysis_flags(sp):
     sp.add_argument("--pyright-python", metavar="PATH", help="target interpreter for Pyright imports")
     sp.add_argument("--certs", metavar="DIR")
+    sp.add_argument("--auth-boundary", choices=("off", "report", "isolate"))
     sp.add_argument("--world", action="append", default=[], metavar="KEY=VALUE")
     sp.add_argument("--bindings", metavar="FILE")
     sp.add_argument("--pyright", nargs="?", const="basedpyright", metavar="EXECUTABLE")
 
 
-def _world(args, endpoints):
-    world = {}
-    if getattr(args, "bindings", None):
-        world.update(args._adapter.last_index.registry.bindings.config_values)
+def _world_options(args):
     overrides = {}
     for item in getattr(args, "world", ()):
         key, sep, value = item.partition("=")
         if not sep or not key:
             raise SystemExit("--world expects KEY=VALUE")
         overrides[key] = value
-    names = {n for ep in endpoints for e in ep.effects for n in effect_flags(e)}
-    return {**resolve_world(world, names), **resolve_world(overrides, names)}
+    return overrides
+
+
+def _world(args, endpoints):
+    return getattr(args, "_resolved_world", {})
 
 
 def cmd_scan(args) -> int:

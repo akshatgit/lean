@@ -71,6 +71,7 @@ class Policy:
     config_keyed: dict[str, set[str]] = field(default_factory=dict)
     metadata: dict[str, str] = field(default_factory=dict)
 
+    auth_boundary: str = "report"
     orm_session_only: bool = False
 
     def to_json(self) -> list:
@@ -192,8 +193,12 @@ def parse_policy(data: dict) -> Policy:
     id_attr = str(pr.get("id", "current_user.id")).split(".")[-1]
     bypass = pr.get("bypass")
     bypass_pred = air.eq(air.principal(str(bypass).split(".")[-1]), air.const("true")) if bypass else None
+    boundary_mode = (pr.get("boundary") or {}).get("mode", "report")
+    if boundary_mode not in {"off", "report", "isolate"}:
+        raise PolicyError("principal.boundary.mode must be off, report or isolate")
     pol = Policy(
         id_attr=id_attr,
+        auth_boundary=boundary_mode,
         principal_dependencies={str(x) for x in (pr.get("dependencies") or [])},
         principal_types={str(x) for x in (pr.get("types") or [])},
         superuser_dependencies={str(x) for x in (pr.get("superuser_dependencies") or [])},

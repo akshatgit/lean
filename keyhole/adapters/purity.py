@@ -1047,6 +1047,52 @@ class Purity:
                 return None
         return candidate
 
+    def session_provider(self, ctx, call, *, wrapper=True):
+        if not isinstance(call, ast.Call) or call.args or call.keywords:
+            return False
+        ident = self.identity(ctx, call.func)
+        classes = {"sqlalchemy.ext.asyncio.AsyncSession", "sqlalchemy.orm.Session",
+                   "sqlmodel.ext.asyncio.session.AsyncSession"}
+        if ident and ident[0] == "ext":
+            return ident[1] in classes
+        if ident and ident[0] == "global" and self._unique(ident[1]):
+            factory = self.index.aliases.get(ident[1])
+            if not isinstance(factory, ast.Call):
+                return False
+            mod = self.module_ctx(ident[1].rpartition(".")[0])
+            ctor = self.identity(mod, factory.func)
+            if ctor == ("ext", "sqlalchemy.orm.scoped_session"):
+                if len(factory.args) != 1 or factory.keywords or not isinstance(factory.args[0], ast.Call):
+                    return False
+                factory = factory.args[0]
+                ctor = self.identity(mod, factory.func)
+            return ctor in {("ext", "sqlalchemy.ext.asyncio.async_sessionmaker"),
+                            ("ext", "sqlalchemy.orm.sessionmaker")} and all(
+                kw.arg and (kw.arg != "class_" or self.identity(mod, kw.value) in
+                            {("ext", cls) for cls in classes}) for kw in factory.keywords)
+        if not wrapper:
+            return False
+        targets = self.dispatch_targets(ctx, call) or ()
+        for module, fn, owner in targets:
+            mod = self.module_ctx(module)
+            if len(fn.decorator_list) != 1 or self.identity(mod, fn.decorator_list[0]) not in {
+                    ("ext", "contextlib.asynccontextmanager"), ("ext", "contextlib.contextmanager")}:
+                return False
+            body = [s for s in fn.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
+            if len(body) != 1 or not isinstance(body[0], (ast.With, ast.AsyncWith)):
+                return False
+            block = body[0]
+            if len(block.items) != 1 or len(block.body) != 1:
+                return False
+            item = block.items[0]
+            stmt = block.body[0]
+            if not (isinstance(item.optional_vars, ast.Name) and isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Yield) and isinstance(stmt.value.value, ast.Name)
+                    and stmt.value.value.id == item.optional_vars.id
+                    and self.session_provider(self.ctx_for(module, fn, owner), item.context_expr, wrapper=False)):
+                return False
+        return bool(targets)
+
     def _entered_type(self, ctx, expr):
         """A binary reader from a concrete pathlib constructor has a standard __enter__."""
         if not (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)

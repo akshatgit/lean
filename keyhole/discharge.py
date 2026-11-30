@@ -399,6 +399,8 @@ def _check(use, purity, hole, discharge_spec, *, registry=None, hub_context=None
         return "REFUTED", f"invalid discharge for {hole.kind}"
     try:
         ctx, n = _site(purity, hole)
+        if isinstance(n, ast.Call) and _protected_sink(purity, ctx, n):
+            return "REFUTED", "R13 protected sink"
         if use == "single_assignment":
             _single(purity, ctx, n, hole, hub_context)
         elif use == "all_members_free":
@@ -447,6 +449,32 @@ def _tripwire(p, ctx, call):
     return (leaf in {"execute", "executemany", "commit", "rollback", "flush", "cursor", "listens_for",
                      "eval", "exec"} or name.endswith("event.listen") or name == "sqlalchemy.text"
             or name.startswith("subprocess."))
+
+
+def _protected_sink(p, ctx, call):
+    ident = p.identity(ctx, call.func)
+    name = ident[1] if ident else dotted(call.func) or ""
+    leaf = call.func.attr if isinstance(call.func, ast.Attribute) else name.rpartition(".")[2]
+    if isinstance(call.func, ast.Attribute):
+        receiver = call.func.value
+        sources = [receiver]
+        if isinstance(receiver, ast.Name):
+            for kind, payload in ctx.bindings.get(receiver.id, ()):
+                if kind == "assign":
+                    sources.append(payload[0])
+                elif kind in {"param", "with"}:
+                    sources.append(payload)
+        for source in sources:
+            base = p.identity(ctx, source.func if isinstance(source, ast.Call) else source)
+            if base and base[1].startswith(("aiohttp.ClientSession", "httpx.", "requests.", "boto3.")):
+                return True
+    if name.startswith(("httpx.", "aiohttp.", "requests.", "urllib.request.", "subprocess.",
+                        "asyncio.create_subprocess_", "boto3.")):
+        return True
+    return (name in {"os.system", "os.popen", "asyncio.create_task", "aiofiles.open",
+                     "builtins.exec", "builtins.eval"} or ident in {("builtin", "eval"), ("builtin", "exec")}
+            or leaf in {"get_file", "save_file", "delete_file", "handle_request",
+                        "handle_post_message", "add_task"})
 
 
 def _scheduled_free(p, ctx, call, method):
@@ -522,6 +550,8 @@ def run_refuters(purity, root_symbol, closure_symbols, *, db_stack_symbols=()):
                     ):
                         continue
                     objections.add(f"{rule} {reason}")
+            if _protected_sink(p, scope, n):
+                objections.add(f"R13 protected sink at {symbol}:{n.lineno} calls {name or leaf}")
             if _tripwire(p, scope, n):
                 objections.add(f"R5 {symbol}:{n.lineno} calls {name or leaf}")
             if leaf in {"create_task", "to_thread", "submit", "run_in_executor", "call_soon",

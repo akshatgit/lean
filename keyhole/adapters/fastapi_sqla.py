@@ -157,7 +157,13 @@ class _RepoIndex:
     """Cross-file aliases, imports, and functions used by the adapter."""
 
     def __init__(self, repo: Path, parsed: list[tuple[Path, ast.AST]], models: set[str], policy=None,
-                 assumptions=None, python_exe=None):
+                 assumptions=None, python_exe=None, world=None, auth_boundary="report"):
+        self.world = world or {}
+        self.auth_boundary = auth_boundary
+        self.auth_boundaries = {}
+        self.boundary_cache = {}
+        if auth_boundary not in {"off", "report", "isolate"}:
+            raise ValueError(f"unknown auth boundary mode {auth_boundary!r}")
         self.python_exe = python_exe
         self.repo = repo
         self.models = models
@@ -233,6 +239,7 @@ class _RepoIndex:
     def is_principal_dependency(self, name: str) -> bool:
         return (
             bool(self.policy and name in self.policy.principal_dependencies)
+            or bool(self.policy and name in self.policy.superuser_dependencies)
             or any(token in name.lower() for token in ("user", "auth", "principal"))
         )
 
@@ -709,6 +716,9 @@ class _HelperAnalysis:
     facts: list = field(default_factory=list)
     row_facts: dict = field(default_factory=dict)
     resource_facts: dict = field(default_factory=dict)
+    world_pruned: tuple = ()
+    boundary_records: dict = field(default_factory=dict)
+    auth_blockers: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -723,6 +733,9 @@ class _DepAnalysis:
     principal_effect_ids: frozenset
     principal_dep_effect_ids: frozenset
     has_principal: bool
+    optional: bool
+    forwarded_verified: bool
+    roles: tuple
     forwards_principal: bool
     header_only: bool
     lookup_identity: bool
@@ -732,6 +745,9 @@ class _DepAnalysis:
     hit_cycle: bool = False
     cycle_cut_targets: frozenset[str] = frozenset()
     required_depth: int = 0
+    world_pruned: tuple = ()
+    boundary_records: dict = field(default_factory=dict)
+    auth_blockers: frozenset = frozenset()
 
 
 def _origin_effect_ids(origin):
@@ -746,17 +762,17 @@ def _origin_effect_ids(origin):
 
 
 def _effect_key(effect, site):
-    return (effect.kind, effect.resource, effect.origin, effect.assumed_from, site,
+    return (effect.dep_chain, effect.kind, effect.resource, effect.origin, effect.assumed_from, site,
             effect.uses_assumed_guard, repr(effect.facts), repr(effect.selector), tuple(map(repr, effect.guards)),
             repr(getattr(effect, "_key_origin", None)), getattr(effect, "_credential_lookup_fn", None))
 
 
 def _opaque_key(o, site):
-    return o.call, o.reason, o.may_block, o.may_have_effects, o.target, o.origin, site
+    return o.call, o.reason, o.may_block, o.may_have_effects, o.target, o.origin, site, o.dep_chain
 
 
 def _check_key(check, site, file):
-    return check.expression, check.origin or f"{file}:{check.line}", check.oracle_target, site
+    return check.expression, check.origin or f"{file}:{check.line}", check.oracle_target, site, check.dep_chain
 
 
 def _returned_ids(row, origin):
@@ -800,6 +816,7 @@ class _AnalysisState:
     config_pins: frozenset = frozenset()
     config_aliases: dict = field(default_factory=dict)
     truthy_principal_fields: frozenset = frozenset()
+    db_vars: frozenset = frozenset()
 
 
 def falls_only_by_return(fn) -> bool:
@@ -835,15 +852,29 @@ class FastAPISQLAlchemyAdapter:
         return 0.0
 
     def extract(self, repo: Path, summaries: dict, *, include_tests: bool = False, policy=None,
-                assumptions=None, bindings=None, pyright=None, pyright_python=None, certs=None) -> list:
+                assumptions=None, bindings=None, pyright=None, pyright_python=None, certs=None, world: dict[str, str] | None = None,
+                auth_boundary: str = "report") -> list:
         parsed = []
         for p in _python_files(repo, include_tests=include_tests):
             parsed.append((p, ast.parse(p.read_bytes(), filename=str(p))))
         models = find_models(t for _, t in parsed)
-        index = _RepoIndex(repo, parsed, models, policy, assumptions, pyright_python)
+        index = _RepoIndex(repo, parsed, models, policy, assumptions, pyright_python, world, auth_boundary)
         if bindings:
             from .registry import load_bindings
             index.registry.bindings = load_bindings(index, bindings)
+        if world or bindings and index.registry.bindings.config_values:
+            from ..checker import resolve_world
+            cfg = index._config_index = prov.ConfigIndex(index)
+            names = set(cfg._flag_sources.values())
+            for cls in cfg.settings:
+                for base in cfg.purity._hierarchy(cls) or ():
+                    for stmt in cfg.purity.class_defs[base][1].body:
+                        targets = (stmt.targets if isinstance(stmt, ast.Assign) else
+                                   [stmt.target] if isinstance(stmt, ast.AnnAssign) else [])
+                        names.update(f"{cls}.{t.id}" for t in targets if isinstance(t, ast.Name)
+                                     and cfg.declared_field(cls, t.id))
+            defaults = index.registry.bindings.config_values if bindings else {}
+            index.world = {**resolve_world(defaults, names), **resolve_world(world, names)}
         if pyright:
             from .receiver_types import probe
             index.purity.receiver_types = probe(index, [], pyright, pyright_python)
@@ -1071,6 +1102,10 @@ class _FunctionAnalyzer:
     def run(self) -> air.Endpoint:
         self._signature()
         self._analyze_body()
+        self.ep.auth_boundaries = tuple(sorted(self.ep.boundary_records))
+        for boundary in self.ep.boundary_records.values():
+            if self.ep.key not in boundary.routes:
+                boundary.routes.append(self.ep.key)
         # Include resolved body helpers even when analysis emitted no evidence.
         pending = list(self.fn.body)
         while pending:
@@ -1097,8 +1132,7 @@ class _FunctionAnalyzer:
                 # `@router.get(..., dependencies=[Depends(f)])` runs f before the body.
                 for i, dep_name in enumerate(self._route_dependencies()):
                     short = dep_name.split(".")[-1]
-                    if self.policy and short in self.policy.superuser_dependencies:
-                        continue  # declared in the policy: trusted authentication
+
                     # A name that merely looks like authentication is verified like a
                     # name-matched principal parameter; anything else is a dependency.
                     looks_like_auth = bool(self.index and self.index.is_principal_dependency(short))
@@ -1106,6 +1140,7 @@ class _FunctionAnalyzer:
                                              as_principal=looks_like_auth)
         self.principal_rebound = self.principal in self._untrackable
         falls_through = self._block(self.fn.body)
+        self.implicit_none = falls_through
         terminal_states = list(self.return_states)
         if falls_through:
             terminal_states.append(self._snapshot())
@@ -1311,6 +1346,22 @@ class _FunctionAnalyzer:
                 return result[0], result[1][0], result[2], result[4]
         return None
 
+    def _world_branch(self, s):
+        if not self.index or not self.index.world:
+            return None
+        # Preserve the symbolic precondition of a pure authorization guard.
+        # Its early bare return has no code to discharge, and Lean needs both
+        # outcomes to report a violated deployment invariant.
+        if (self.helper_mode and len(s.body) == 1 and not s.orelse
+                and isinstance(s.body[0], ast.Return) and s.body[0].value is None
+                and self.rows and self.fn.body[-1] is not s):
+            return None
+        from .world import decide
+        def flag(node):
+            term = self.values.get(node.id) if isinstance(node, ast.Name) else None
+            return air.config_name(term or self._config_term(node))
+        return decide(s.test, flag, self.index.world, self._config_index())
+
     def _binding_branch(self, s):
         """(value, notes) when the initialized binding of a local decides `if` test
         s.test (Registry.decide), else None.  The local must be assigned exactly once
@@ -1396,13 +1447,13 @@ class _FunctionAnalyzer:
                               f"(adapter.ignore_calls); a call was treated as effect-free on that basis")
 
     def _opaque(self, call: str, reason: str, line: int, *, effects: bool = True, block: bool = True,
-                node=None, target: str | None = None):
+                node=None, target: str | None = None, dep_chain=()):
         """Record an unmodeled operation.  `node` (the call) or `target` says what an
         assumption would have to name to cover it; `keyhole worklist` groups by that."""
         origin = f"{self.ep.file}:{getattr(node, 'lineno', line)}"
         if node is not None and self.index is not None:
             target = target or self.index.purity.call_target(self._pctx(), node)
-        opaque = air.Opaque(call, reason, line, block, effects, target, origin)
+        opaque = air.Opaque(call, reason, line, block, effects, target, origin, dep_chain=dep_chain)
         key = _opaque_key(opaque, None)
         if key not in self._opaque_keys:
             self._opaque_keys.add(key)
@@ -1410,6 +1461,8 @@ class _FunctionAnalyzer:
 
     def _kill(self, name: str):
         """Forget everything tracked about a local that was rebound to something unknown."""
+        if name not in {"db", "session"}:
+            self.db_vars.discard(name)
         if name == self.principal:
             self.principal_rebound = True
         for table in (self.rows, self.creates, self.queries, self.query_results, self.values,
@@ -1643,10 +1696,11 @@ class _FunctionAnalyzer:
             dict(self.var_types), set(self.updated), dict(self.unresolved_values),
             dict(self.run_models), self.principal_rebound, self.global_assumed_from,
             dict(self.origins), list(self.facts), copy.deepcopy(self.resource_facts), self.config_pins,
-            dict(self.config_aliases), self.truthy_principal_fields,
+            dict(self.config_aliases), self.truthy_principal_fields, frozenset(self.db_vars),
         )
 
     def _restore(self, state: _AnalysisState):
+        self.db_vars = set(state.db_vars)
         self.run_models = dict(state.run_models)
         self.global_guards = list(state.global_guards)
         self.write_path_guards = list(state.write_path_guards)
@@ -1810,6 +1864,7 @@ class _FunctionAnalyzer:
         if len(states) == 1:
             return copy.deepcopy(states[0])
         merged = copy.deepcopy(states[0])
+        merged.db_vars = frozenset.intersection(*(state.db_vars for state in states))
         merged.principal_rebound = any(state.principal_rebound for state in states)
         merged.global_guards = self._common_lists([state.global_guards for state in states])
         conditions = [[p for p in state.global_guards if p not in merged.global_guards and self._flag_equality(p)]
@@ -2180,6 +2235,10 @@ class _FunctionAnalyzer:
             return None
         func = e.func
         ident = purity.identity(ctx, func)
+        if self.principal_chain and isinstance(func, ast.Attribute) and func.attr == "get":
+            from .auth_boundary import request_credential
+            if request_credential(ctx, purity, e):
+                return prov.SECRET
         if self.principal_chain and ident in (("ext", "secrets.compare_digest"), ("ext", "hmac.compare_digest")):
             if len(e.args) == 2 and not e.keywords:
                 origins = [self._origin(arg, env, depth + 1) for arg in e.args]
@@ -2518,23 +2577,35 @@ class _FunctionAnalyzer:
                 # model itself has policy rules. A name-only match never overwrites an
                 # already-chosen principal (no last-wins); policy declarations always win.
                 exclude_resource = arg_is_resource and not user_token
-                if policy_dep or superuser_dep or (
+                # Follow forwarding wrappers whose own names are application-specific.
+                wrapper = self.index.functions.get(self.index.resolve_name(dep_module, dep)) if self.index else None
+                forwarded = False
+                if wrapper and self.index.auth_boundary == "isolate" and self.principal is None:
+                    args = wrapper.node.args
+                    parameters = [*args.posonlyargs, *args.args]
+                    defaults = [None] * (len(parameters) - len(args.defaults)) + list(args.defaults)
+                    for formal, marker in zip(parameters + args.kwonlyargs, defaults + args.kw_defaults):
+                        name = self._depends_target(marker) or self._depends_target(formal.annotation)
+                        if name and self.index.is_principal_dependency(name):
+                            tail = wrapper.node.body[-1]
+                            forwarded |= isinstance(tail, ast.Return) and isinstance(tail.value, ast.Name) and tail.value.id == formal.arg
+                if policy_dep or superuser_dep or forwarded or (
                         token_match and not exclude_resource and self.principal is None):
                     self.principal = arg.arg
                     self.ep.principal_binding = arg.arg
                     self.ep.principal_via = "dependency"
-                    if superuser_dep:
+                    if superuser_dep and self.index.auth_boundary != "isolate":
                         self.global_guards.append(air.eq(air.principal("is_superuser"), air.const(True)))
                         self.global_assumed_from = f"principal dependency {dep}"
                         self._assume(f"superuser:{dep}",
                                      f"dependency {dep} is declared to admit superusers only (policy)")
-                    if not superuser_dep and (not policy_dep or (self.policy and dep in self.policy.principal_dependencies)):
+                    if superuser_dep or not policy_dep or (self.policy and dep in self.policy.principal_dependencies):
                         # Trusting the returned identity does not exempt other reads
                         # or writes in the dependency from the endpoint policy.
                         self.principal_dependencies.append((arg.arg, dep, dep_module))
                 elif any(k in low for k in ("db", "session")):
                     self.db_vars.add(arg.arg)
-                    if implementation:
+                    if implementation or (self.principal_chain and self.index.auth_boundary == "isolate"):
                         self.dependency_params.append((arg.arg, dep, dep_module))
                 else:
                     # A dependency that may load and authorize a resource (the dominant
@@ -3614,7 +3685,19 @@ class _FunctionAnalyzer:
                 if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
                     self._kill(sub.target.id)
         if isinstance(s, ast.If):
-            decided = self._binding_branch(s)
+            decided = self._world_branch(s)
+            if decided:
+                if self.principal_chain:
+                    # Keep return-path conditions for the independent auth-strength check.
+                    self.config_pins |= {(k, v == "true") for k, v in decided[1]
+                                         if self._config_index().boolean(k)}
+                for flag, value in decided[1]:
+                    site = f"{self.ep.file}:{s.lineno}"
+                    self._assume(f"config-world:{flag}={value}",
+                                 f"deployment pins {flag} to {value} (pruned unreachable branch at {site})")
+                    self.ep.world_pruned.append((flag, value, site))
+            else:
+                decided = self._binding_branch(s)
             if decided is not None:
                 # The test is in Registry.decide's effect-free fragment and its value is
                 # fixed by the binding-init premise (recorded with the pruning): only
@@ -3654,11 +3737,15 @@ class _FunctionAnalyzer:
                 # Zero iterations is always possible; only facts common with the entry survive.
                 self._restore(self._merge_states([base, body]))
             else:
-                self._model_calls_in([item.context_expr for item in s.items], s.lineno)
                 for item in s.items:
                     if item.optional_vars is not None:
                         for name in self._stored_names(item.optional_vars):
                             self._kill(name)
+                    if (self.index and self.index.purity.session_provider(self._pctx(), item.context_expr)):
+                        self._visited.add(id(item.context_expr))
+                        if isinstance(item.optional_vars, ast.Name):
+                            self.db_vars.add(item.optional_vars.id)
+                    self._model_calls_in([item.context_expr], s.lineno)
                 # __exit__ may suppress a denial and continue after this block.
                 enclosing_with, self.inside_with = self.inside_with, True
                 try:
@@ -3752,7 +3839,7 @@ class _FunctionAnalyzer:
                     if effect and self._is_credential_lookup(value, effect):
                         effect._credential_lookup_fn = id(self.fn)
                         returned = self._query_row(built, effect, s.lineno)
-                    elif effect and built.terminal is None and (
+                    elif (effect or built.variants) and built.terminal is None and (
                             built.sqlmodel_entity_select and self._direct_exec_first(value)
                             or isinstance(value.func, ast.Attribute) and value.func.attr == "get"
                             and _dotted(value.func.value) in self.db_vars):
@@ -3781,6 +3868,11 @@ class _FunctionAnalyzer:
             self.returned_rows.append(returned)
             self.return_states.append(self._snapshot())
             return False
+        if (isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Attribute)
+                and isinstance(s.target.value, ast.Name) and s.target.value.id in self.rows):
+            self._assign_attribute(s.target, s.value, s.lineno)
+            self._model_calls_in([s.value], s.lineno)
+            return True
         # Any other statement (multi-target/augmented assignment, del, nested def,
         # match, import, ...) is not modeled.  Its calls are classified by the totality
         # sweep; here we only make sure no stale binding survives it.
@@ -3806,6 +3898,8 @@ class _FunctionAnalyzer:
             name = target.id
             tables = (self.rows, self.creates, self.queries, self.query_results, self.values)
             before = [table.get(name) for table in tables]
+            if name not in {"db", "session"}:
+                self.db_vars.discard(name)
             self.var_types.pop(name, None)
             alias_model, alias_column = self.model_aliases.get(name), self.column_aliases.get(name)
             origins = self.run_models.get(value.id) if isinstance(value, ast.Name) else None
@@ -3860,6 +3954,10 @@ class _FunctionAnalyzer:
             self._kill(stored)
 
     def _assign_name(self, target, value, line):
+        if self.index and self.index.purity.session_provider(self._pctx(), value, wrapper=False):
+            self.db_vars.add(target.id)
+            self._visited.add(id(value))
+            return
         if isinstance(value, (ast.Dict, ast.List, ast.Set, ast.Tuple)):
             self.var_types[target.id] = type(value).__name__.lower()
             self.unresolved_values.pop(target.id, None)
@@ -4004,7 +4102,8 @@ class _FunctionAnalyzer:
                     if guard not in guards:
                         guards.append(guard)
                     assumed = key or assumed
-                self._emit("update", r["model"], r["selector"], guards, line, assumed, row=r)
+                effect = self._emit("update", r["model"], r["selector"], guards, line, assumed, row=r)
+                effect._written_field = target.attr
 
     def _new_instance_model(self, value) -> str | None:
         """Model name if `value` is `Model.<factory>(source, ...)` and the result is
@@ -4048,7 +4147,9 @@ class _FunctionAnalyzer:
         return name
 
     def _query_row(self, query, effect, line):
-        return {"model": query.model, "selector": air.and_(*query.conds),
+        selector = (air.or_(*(air.and_(*clauses, *guards) for clauses, guards in query.variants))
+                    if query.variants else air.and_(*query.conds))
+        return {"model": query.model, "selector": selector,
                 "guards": list(self.global_guards), "line": line, "assumed_from": None,
                 "read_emitted": True, "effect": effect,
                 "effect_id": getattr(effect, "_analysis_id", None)}
@@ -4558,6 +4659,9 @@ class _FunctionAnalyzer:
                 child.hit_cycle, frozenset(child.cycle_cut_targets), child.max_checked_depth - self.depth,
             )
             analysis.resource_facts = child.resource_facts if not child.syntax.has_yield else {}
+            analysis.world_pruned = tuple(child.ep.world_pruned)
+            analysis.boundary_records = child.ep.boundary_records
+            analysis.auth_blockers = frozenset(child.ep.auth_blockers)
             analysis.facts = child.facts
             analysis.row_facts = {n: child.rows[n]["facts"] for n in seeded_guards
                                   if n in child.rows and child.rows[n].get("facts")}
@@ -4601,21 +4705,22 @@ class _FunctionAnalyzer:
             self._merged_effect_keys.add(key)
         self.ep.effects.append(effect)
 
-    def _merge_summary_notes(self, opaques, checks, line, symbol, site, source_file):
+    def _merge_summary_notes(self, opaques, checks, line, symbol, site, source_file, prefix=()):
         for opaque in opaques:
-            key = _opaque_key(opaque, site)
+            key = (*_opaque_key(opaque, site)[:-1], prefix + opaque.dep_chain)
             if key not in self._opaque_keys:
                 self._opaque_keys.add(key)
                 self.ep.opaque.append(air.Opaque(
                     opaque.call, opaque.reason, line, opaque.may_block, opaque.may_have_effects,
-                    opaque.target, opaque.origin, (*opaque.via, symbol) if symbol else opaque.via, site))
+                    opaque.target, opaque.origin, (*opaque.via, symbol) if symbol else opaque.via, site,
+                    prefix + opaque.dep_chain))
         for check in checks:
-            key = _check_key(check, site, source_file)
+            key = (*_check_key(check, site, source_file)[:-1], prefix + check.dep_chain)
             if key not in self._merged_check_keys:
                 self._merged_check_keys.add(key)
                 self.ep.unmodeled_checks.append(air.UnmodeledCheck(
                     check.expression, line, check.origin or f"{source_file}:{check.line}", site,
-                    check.oracle_target))
+                    check.oracle_target, prefix + check.dep_chain))
 
     def _instantiate_facts(self, facts, bound):
         for fact in facts:
@@ -4661,6 +4766,9 @@ class _FunctionAnalyzer:
                 effect_by_child_id[child_id] = copied
         self._merge_summary_notes(analysis.opaque, analysis.unmodeled_checks, line, symbol, site, source_file)
         self.ep.uses_assumed_guard |= analysis.uses_assumed_guard
+        self.ep.world_pruned.extend(site for site in analysis.world_pruned if site not in self.ep.world_pruned)
+        self.ep.boundary_records.update(analysis.boundary_records)
+        self.ep.auth_blockers.update(analysis.auth_blockers)
         for key, reason in analysis.assumptions.items():
             self._assume(key, reason)  # whatever the helper's model assumed, the caller assumes
 
@@ -4777,26 +4885,35 @@ class _FunctionAnalyzer:
                 ref = self.index.functions.get(implementation[1])
         trusted = bool(as_principal and self.policy and
                        dep_name.split(".")[-1] in self.policy.principal_dependencies)
+        def unavailable(reason):
+            chain = (qualified_dep,) if self.index.auth_boundary != "off" else ()
+            if as_principal and chain:
+                boundary = self.index.auth_boundaries.setdefault(qualified_dep, air.AuthBoundary(
+                    qualified_dep, chain, "OPAQUE", [reason], internal_opaques=1))
+                self.ep.boundary_records[qualified_dep] = boundary
+            return chain
+
         declared = self._dependency_declaration(dep_name, qualified_dep, ref)
-        if declared:
+        if declared and not (as_principal and self.index.auth_boundary == "isolate"):
             self._assume(f"ignore:{declared}", f"dependency {declared} is declared data-irrelevant in the "
                                                f"policy (adapter.ignore_calls); its body was not analyzed")
             return  # explicitly declared data-irrelevant in the policy
         if ref is None:
-            if trusted:
+            chain = unavailable("dependency source unavailable")
+            if trusted and self.index.auth_boundary != "isolate":
                 return  # the explicit principal contract covers an external provider
             # FastAPI runs this code before the handler.  If we cannot read it we
             # cannot rule out object access, whatever the parameter is typed as.
             self._opaque(f"{dep_name}(...)",
                          "principal_dependency_unverified" if as_principal
-                         else "dependency_source_unavailable", line)
+                         else "dependency_source_unavailable", line, dep_chain=chain)
             return
         qualified = ".".join(x for x in (ref.module, ref.owner_class, ref.node.name) if x)
         if not self.index.purity._decorators_ok(ref.module, ref.node, ref.owner_class):
-            self._opaque(f"{qualified}(...)", "decorated_helper", line)
+            self._opaque(f"{qualified}(...)", "decorated_helper", line, dep_chain=unavailable("decorated helper"))
             return
         if self._cut_call(qualified):
-            self._opaque(f"{qualified}(...)", "recursion_or_depth_limit", line)
+            self._opaque(f"{qualified}(...)", "recursion_or_depth_limit", line, dep_chain=unavailable("incomplete dependency closure"))
             return
         # A dependency's own sub-dependencies run too, and they are parameters, not calls
         # in its body: the effect-freedom proof of the body says nothing about them.
@@ -4806,7 +4923,7 @@ class _FunctionAnalyzer:
             self._depends_target(node) is not None
             or self.index.annotation_dependency(ref.module, node) is not None
             for node in [*dep_defaults, *(a.annotation for a in dep_args)] if node is not None)
-        if (as_principal or not typed_resource) and not has_subdependencies:
+        if (not as_principal or self.index.auth_boundary == "off") and (as_principal or not typed_resource) and not has_subdependencies:
             free, deps = self.index.purity.function_free_deps(ref.module, ref.node, ref.owner_class)
             if free:
                 self._assume_declared(deps)
@@ -4839,11 +4956,46 @@ class _FunctionAnalyzer:
                 # Beyond fetching its own caller it touches data on that caller's
                 # behalf: this is a resource loader, not the caller.
                 bind_row = True
-                if self.principal == var:
-                    self.principal = None
-                    self.ep.principal_binding = None
-                    self.ep.principal_via = "none"
 
+        if as_principal and self.index.auth_boundary != "off":
+            from .auth_boundary import build
+            if id(dep) not in self.index.boundary_cache:
+                self.index.boundary_cache[id(dep)] = build(self, ref, qualified, dep, trusted)
+            boundary = self.index.boundary_cache[id(dep)]
+            self.ep.boundary_records.update(dep.boundary_records)
+            self.ep.boundary_records[qualified] = boundary
+            self.index.auth_boundaries[qualified] = boundary
+            if self.index.auth_boundary == "isolate":
+                conditions_met = all(self.index.world.get(k) == v for k, v in boundary.config_conditions)
+                if boundary.status in {"ISOLATED", "CONDITIONAL", "OPTIONAL"} and conditions_met:
+                    self.ep.assumptions.update(dep.assumptions)
+                    prefix = "auth-boundary" if trusted else "auth-boundary-inferred"
+                    self._assume(f"{prefix}:{qualified}", f"authentication by {qualified} is isolated")
+                    self.ep.world_pruned.extend(dep.world_pruned)
+                    for flag, value in boundary.config_conditions:
+                        self._assume(f"config-world:{flag}={value}", f"authentication by {qualified} requires {flag}={value}")
+                        if not any((k, v) == (flag, value) for k, v, _ in dep.world_pruned):
+                            self.ep.world_pruned.append((flag, value, f"{ref.file}:{ref.node.lineno}"))
+                    self.ep.auth_blockers.update(dep.auth_blockers)
+                    if boundary.status == "OPTIONAL":
+                        self.ep.auth_blockers.add(f"auth-boundary-optional:{qualified}")
+                    if self.principal == var:
+                        self.facts.extend(dep.roles)
+                    return
+                if boundary.status == "WEAK":
+                    for flag, required in boundary.config_conditions:
+                        if self.index.world.get(flag) in {None, required}:
+                            continue
+                        key = f"auth-boundary-weak:{qualified}:{flag}={self.index.world.get(flag)}"
+                        self.ep.auth_blockers.add(key)
+                        self._assume(key, "deployment permits a credentialless principal")
+                elif self.principal == var:
+                    self.ep.auth_blockers.add(f"auth-boundary-{boundary.status.lower()}:{qualified}")
+
+        if as_principal and bind_row and self.principal == var:
+            self.principal = None
+            self.ep.principal_binding = None
+            self.ep.principal_via = "none"
         returned = dep.returned_row
         id_map = {}
         referenced = (_returned_ids(returned, dep.returned_origin)
@@ -4858,6 +5010,8 @@ class _FunctionAnalyzer:
             copied.assumed_from = copied.assumed_from or self.global_assumed_from
             copied.line = line
             copied.helper_site = None
+            if self.index.auth_boundary != "off":
+                copied.dep_chain = (qualified, *effect.dep_chain)
             self._append_summary_effect(copied, as_principal or child_id in referenced)
             if as_principal:
                 self._principal_dep_effect_ids.add(copied._analysis_id)
@@ -4868,13 +5022,17 @@ class _FunctionAnalyzer:
         # operations above, even those that use a request parameter inside auth.
         # A provider with other inputs may pass an attacker-chosen object to an
         # opaque call. Even an explicit principal contract cannot scope that read.
-        trusted_internals = trusted and dep.header_only
+        trusted_internals = trusted and dep.header_only and self.index.auth_boundary != "isolate"
         if trusted_internals and dep.opaque:
             self._assume(f"ignore:principal-internals:{qualified}",
                          f"policy trusts opaque authentication internals of {qualified}")
         self._merge_summary_notes(() if trusted_internals else dep.opaque, dep.unmodeled_checks,
-                                  line, qualified, None, ref.file)
+                                  line, qualified, None, ref.file,
+                                  prefix=(qualified,) if self.index.auth_boundary != "off" else ())
         self.ep.uses_assumed_guard |= dep.uses_assumed_guard
+        self.ep.world_pruned.extend(site for site in dep.world_pruned if site not in self.ep.world_pruned)
+        self.ep.boundary_records.update(dep.boundary_records)
+        self.ep.auth_blockers.update(dep.auth_blockers)
         for key, reason in dep.assumptions.items():
             self._assume(key, reason)
 
@@ -4998,8 +5156,25 @@ class _FunctionAnalyzer:
                     and child._returns_lookup_immediately(returned)
                     or child._assumes_returned_identity(read.selector, self.policy.id_attr if self.policy else "id",
                                                         trusted, getattr(read, "_key_origin", None)))
+        from .auth_boundary import role_facts
+        nested = child.ep.boundary_records
+        forwarded = any(nested.get(self.index.resolve_name(mod, name)) and
+                        nested[self.index.resolve_name(mod, name)].status in {"ISOLATED", "CONDITIONAL", "OPTIONAL"}
+                        for var, name, mod in child.principal_dependencies if child.principal == var)
+        annotation = ref.node.returns
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                annotation = ast.parse(annotation.value, mode="eval").body
+            except SyntaxError:
+                annotation = None
+        optional = child.implicit_none or child._none_returns or annotation and any(
+            isinstance(n, ast.Constant) and n.value is None or isinstance(n, ast.Name) and n.id == "Optional"
+            or isinstance(n, ast.Attribute) and n.attr == "Optional" for n in ast.walk(annotation))
         dep = _DepAnalysis(
-            effects=tuple(child.ep.effects), opaque=tuple(child.ep.opaque),
+            optional=bool(optional), forwarded_verified=forwarded,
+            roles=tuple(role_facts(ref.node, child.principal)) if forwarded and not child.principal_rebound else (),
+            world_pruned=tuple(child.ep.world_pruned), boundary_records=child.ep.boundary_records,
+            auth_blockers=frozenset(child.ep.auth_blockers), effects=tuple(child.ep.effects), opaque=tuple(child.ep.opaque),
             unmodeled_checks=tuple(child.ep.unmodeled_checks), assumptions=dict(child.ep.assumptions),
             uses_assumed_guard=child.ep.uses_assumed_guard, returned_row=returned,
             returned_origin=child.returned_origin, principal_effect_ids=frozenset(child._principal_effect_ids),
@@ -5431,6 +5606,10 @@ class _FunctionAnalyzer:
         """Classify one call that is not a recognised query.  Every exit either models
         the call, proves it effect-free, or records an effect-capable opaque."""
         self._visited.add(id(call))
+        if self.principal_chain:
+            from .auth_boundary import request_credential
+            if request_credential(self._pctx(), self.index.purity, call):
+                return
         name = _dotted(call.func)
         self._run_effect(call, line)
         display_name = name or ast.unparse(call.func)[:80]
@@ -5652,6 +5831,8 @@ class _FunctionAnalyzer:
         )
         if kind != "read":
             self.resource_facts.pop(model, None)
+        if row:
+            effect._key_origin = getattr(row.get("effect"), "_key_origin", None)
         effect.origin = (self.ep.file, line)
         effect._analysis_id = self._next_effect_id
         self._next_effect_id += 1

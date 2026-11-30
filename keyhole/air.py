@@ -214,9 +214,13 @@ class Effect:
 
     facts: list[Fact] = field(default_factory=list)
 
+    dep_chain: tuple[str, ...] = ()
+
     def to_json(self) -> dict:
         d = {"kind": self.kind, "resource": self.resource,
              "selector": self.selector, "guards": self.guards, "line": self.line}
+        if self.dep_chain:
+            d["dep_chain"] = list(self.dep_chain)
         if self.facts:
             d["facts"] = [f.to_json() for f in self.facts]
         if self.uses_assumed_guard:
@@ -248,9 +252,13 @@ class Opaque:
     via: tuple = ()
     helper_site: tuple | None = field(default=None, compare=False)
 
+    dep_chain: tuple[str, ...] = ()
+
     def to_json(self) -> dict:
         data = {"call": self.call, "reason": self.reason, "line": self.line,
                 "may_block": self.may_block, "may_have_effects": self.may_have_effects}
+        if self.dep_chain:
+            data["dep_chain"] = list(self.dep_chain)
         if self.target:
             data["target"] = self.target
         if self.origin:
@@ -269,8 +277,29 @@ class UnmodeledCheck:
 
     oracle_target: str | None = None
 
+    dep_chain: tuple[str, ...] = ()
+
     def to_json(self) -> dict:
-        return {"expression": self.expression, "line": self.line}
+        return {"expression": self.expression, "line": self.line,
+                **({"dep_chain": list(self.dep_chain)} if self.dep_chain else {})}
+
+
+@dataclass
+class AuthBoundary:
+    provider: str
+    chain: tuple[str, ...]
+    status: str
+    reasons: list[str] = field(default_factory=list)
+    param_closure: list[str] = field(default_factory=list)
+    config_conditions: list[tuple[str, str]] = field(default_factory=list)
+    side_effects: list[str] = field(default_factory=list)
+    routes: list[str] = field(default_factory=list)
+    internal_effects: int = 0
+    internal_opaques: int = 0
+
+    def to_json(self):
+        from dataclasses import asdict
+        return asdict(self)
 
 
 @dataclass
@@ -293,6 +322,11 @@ class Endpoint:
     helper_sites: set = field(default_factory=set, compare=False)
 
     uses_assumed_guard: bool = False
+
+    world_pruned: list[tuple[str, str, str]] = field(default_factory=list)
+    auth_boundaries: tuple[str, ...] = ()
+    boundary_records: dict = field(default_factory=dict, repr=False)
+    auth_blockers: set[str] = field(default_factory=set)
 
     @property
     def key(self) -> str:
