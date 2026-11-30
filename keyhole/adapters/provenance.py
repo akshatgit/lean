@@ -193,6 +193,7 @@ class ConfigIndex:
         self.settings = {q for q in self.purity.class_defs if self._reaches_base_settings(q, set())}
         self.poisoned_leaves: set[str] = set()     # written somewhere outside its class
         self.poisoned_classes: set[str] = set()    # every field may be written
+        self._containers = {}
         self.notes: list[str] = []
         self.module_flags: set[str] = set()
         self.poisoned_module_flags: set[str] = set()
@@ -494,7 +495,28 @@ class ConfigIndex:
                     declared = True
         return declared
 
-    def settings_type(self, ctx, e, excluded, depth=0):
+    def receiver(self, ctx, expr, excluded, receivers):
+        if not self.settings:
+            return None
+        typ = self.settings_type(ctx, expr, excluded, receivers=receivers)
+        if not typ or typ[0] != "inst" or typ[1] in self.poisoned_classes:
+            return None
+        cls = typ[1]
+        if cls not in self._containers:
+            members = (stmt for base in self.purity._hierarchy(cls) or ()
+                       for stmt in self.purity.class_defs[base][1].body)
+            names = {stmt.target.id for stmt in members
+                     if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)}
+            for base in self.purity._hierarchy(cls) or ():
+                names.update(stmt.name for stmt in self.purity.class_defs[base][1].body
+                             if isinstance(stmt, ast.FunctionDef) and stmt.decorator_list)
+            valid = self.settings - self.poisoned_classes
+            self._containers[cls] = cls in valid or any(
+                (field := self._property_type(cls, name) or self.purity._field_type(cls, name))
+                and field[0] == "inst" and field[1] in valid for name in names)
+        return typ if self._containers[cls] else None
+
+    def settings_type(self, ctx, e, excluded, depth=0, receivers=None):
         """Static type of a settings-object expression: a chain of attributes and
         properties rooted at `self`, a typed parameter, a module global, a no-argument
         call, or a local assigned exactly once from one of those."""
@@ -509,13 +531,15 @@ class ConfigIndex:
                 if len(items) != 1:
                     return None
                 kind, payload = items[0]
+                if kind == "param" and receivers and e.id in receivers:
+                    return receivers[e.id]
                 if kind == "assign":
-                    return self.settings_type(ctx, payload[0], excluded, depth + 1) if payload[0] is not None else None
+                    return self.settings_type(ctx, payload[0], excluded, depth + 1, receivers) if payload[0] is not None else None
                 if kind not in ("self", "param"):
                     return None
             return purity.name_type(ctx, e.id)
         if isinstance(e, ast.Attribute):
-            base = self.settings_type(ctx, e.value, excluded, depth + 1)
+            base = self.settings_type(ctx, e.value, excluded, depth + 1, receivers)
             if not base or base[0] != "inst":
                 return None
             return self._property_type(base[1], e.attr) or purity._field_type(base[1], e.attr)
@@ -548,7 +572,7 @@ class ConfigIndex:
             return None
         return found[0] if found[0][0] == "inst" else None
 
-    def field_name(self, ctx, expr, excluded):
+    def field_name(self, ctx, expr, excluded, receivers=None):
         root = expr
         while isinstance(root, ast.Attribute):
             root = root.value
@@ -558,7 +582,7 @@ class ConfigIndex:
                 return flag
         if not self.settings or not isinstance(expr, ast.Attribute):
             return None
-        t = self.settings_type(ctx, expr.value, excluded)
+        t = self.settings_type(ctx, expr.value, excluded, receivers=receivers)
         if t and t[0] == "inst" and self.declared_field(t[1], expr.attr):
             return f"{t[1]}.{expr.attr}"
         return None

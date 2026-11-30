@@ -764,7 +764,8 @@ def _origin_effect_ids(origin):
 def _effect_key(effect, site):
     return (effect.dep_chain, effect.kind, effect.resource, effect.origin, effect.assumed_from, site,
             effect.uses_assumed_guard, repr(effect.facts), repr(effect.selector), tuple(map(repr, effect.guards)),
-            repr(getattr(effect, "_key_origin", None)), getattr(effect, "_credential_lookup_fn", None))
+            repr(getattr(effect, "_key_origin", None)), getattr(effect, "_credential_lookup_fn", None),
+            getattr(effect, "_cred_compare_scan", False))
 
 
 def _opaque_key(o, site):
@@ -1014,6 +1015,8 @@ class _FunctionAnalyzer:
         self.db_vars = {"db", "session"}
         self.body_vars = set()
         self.var_types: dict[str, str] = {}
+        self.config_receivers = {}
+        self.pruned_nodes = set()
         self.config_aliases = {}
         self.truthy_principal_fields = frozenset()
         self.values: dict[str, air.Term] = {}
@@ -1325,6 +1328,7 @@ class _FunctionAnalyzer:
         for top in nodes:
             for node in ast.walk(top):
                 self._visited.add(id(node))
+                self.pruned_nodes.add(id(node))
 
     def _initialized_service(self, value):
         registry = self.index.registry
@@ -1657,9 +1661,14 @@ class _FunctionAnalyzer:
         purity, ctx = self.index.purity, self._pctx()
         tainted = frozenset(self._query_names)
         dangerous = self._dangerous_names()
+        inspect_auth = self.principal_chain and self.index.auth_boundary != "off"
+        from ..discharge import _protected_sink
         for i, stmt in enumerate(self.fn.body):
             projections = self._projection_calls(self.fn.body[i - 1], stmt) if i else {}
             for node in ast.walk(stmt):
+                if (inspect_auth and isinstance(node, ast.Call) and id(node) not in self.pruned_nodes
+                        and _protected_sink(purity, ctx, node)):
+                    self._opaque(ast.unparse(node.func), "protected_sink", node.lineno, node=node)
                 if id(node) in self._visited:
                     continue
                 if isinstance(node, ast.Call):
@@ -2096,6 +2105,10 @@ class _FunctionAnalyzer:
             cfg = self.index._config_index = prov.ConfigIndex(self.index)
         return cfg
 
+    def _config_excluded(self):
+        inputs = (self.body_vars | self.ep.params.keys()) - self.config_receivers.keys()
+        return self._untrackable | (inputs - {self._pctx().self_name})
+
     def _config_term(self, e):
         """`config:<SettingsClass>.<FIELD>` for a read of a declared field of a pydantic
         BaseSettings object that no code outside the class writes (provenance.ConfigIndex)."""
@@ -2105,8 +2118,7 @@ class _FunctionAnalyzer:
         if not cfg:
             return None
         ctx = self._pctx()
-        request_names = self.ep.params.keys() - {ctx.self_name}
-        qualified = cfg.field_name(ctx, e, self._untrackable | self.body_vars | request_names)
+        qualified = cfg.field_name(ctx, e, self._config_excluded(), self.config_receivers)
         if qualified is None:
             return None
         name = air.CONFIG_PREFIX + qualified
@@ -2227,7 +2239,7 @@ class _FunctionAnalyzer:
                 return None
             if base[0] == "callers" and isinstance(e.slice.value, int):
                 return ("caller", base[1], False)
-            if base in (prov.CRED, prov.CONFIG) and isinstance(e.slice.value, str):
+            if base in (prov.CRED, prov.CONFIG):
                 return base
             return None
         if not isinstance(e, ast.Call) or any(isinstance(a, ast.Starred) for a in e.args) \
@@ -2253,7 +2265,8 @@ class _FunctionAnalyzer:
                 return stored
         if ident and ident[0] == "ext":
             if ident[1] in prov.JWT_DECODERS:
-                return prov.CRED if env is None and self._verified_jwt(e) else None
+                return (prov.CRED if self._verified_jwt(e) and self._origin(e.args[0], env, depth + 1)
+                        in (prov.CRED, prov.SECRET, prov.NONEMPTY_SECRET) else None)
             if ident[1] in prov.HASHES and len(e.args) == 1 and not e.keywords:
                 return self._preserving(self._origin(e.args[0], env, depth + 1))
             if ident[1] == "uuid.UUID" and len(e.args) == 1 and not e.keywords:
@@ -2279,7 +2292,7 @@ class _FunctionAnalyzer:
             if receiver is None:
                 return None
             if func.attr == "get" and 1 <= len(e.args) <= 2 and not e.keywords \
-                    and isinstance(e.args[0], ast.Constant) and isinstance(e.args[0].value, str) \
+                    and isinstance(e.args[0], ast.Constant) \
                     and receiver in (prov.CRED, prov.CONFIG):
                 if len(e.args) == 2 and not isinstance(e.args[1], ast.Constant):
                     return None
@@ -2463,7 +2476,7 @@ class _FunctionAnalyzer:
             if paths:
                 self.returned_origin = ("paths", tuple(paths))
 
-    def _callable_dependency(self, module, dep):
+    def _callable_dependency(self, module, dep, *, auth_inputs=False):
         """Identify the implementation invoked on a uniquely bound module instance."""
         purity = self.index.purity
         # dep is a dotted AST name, possibly the unknown-target sentinel.
@@ -2510,7 +2523,15 @@ class _FunctionAnalyzer:
                 ):
                     return None
             if methods:
-                return ("func", f"{name}.__call__") if len(methods) == 1 else None
+                if len(methods) != 1:
+                    return None
+                symbol = f"{name}.__call__"
+                from .auth_boundary import scheme_inputs
+                if ((auth_inputs or self.principal_chain and self.index.auth_boundary != "off")
+                        and prov.SECURITY_SCHEMES.intersection(mro)
+                        and scheme_inputs(self, self.index.functions.get(symbol))):
+                    return ("scheme", symbol)
+                return ("func", symbol)
         return None
 
     # ---------- signature: principal, db, params ----------
@@ -2535,7 +2556,7 @@ class _FunctionAnalyzer:
             policy_dep = self.policy and dep in self.policy.principal_dependencies
             implementation = (self._callable_dependency(dep_module, dep)
                               if dep and self.index and self.analyze_dependencies else None)
-            if (implementation and implementation[0] == "ext" and
+            if (implementation and implementation[0] in {"ext", "scheme"} and
                     (not implementation[1].endswith(".APIKeyQuery") or arg.arg in CREDENTIAL_FIELDS)):
                 # FastAPI fills it from the request's credential (header, query, cookie).
                 self.secret_params.add(arg.arg)
@@ -3503,6 +3524,9 @@ class _FunctionAnalyzer:
             current = self.origins.get(row[1])
             if current == row or (row[3] is None and current == ("caller", row[2], False)):
                 self.origins[row[1]] = ("matched-row", row)
+                for effect in self.ep.effects:
+                    if effect._analysis_id in row[2]:
+                        effect._cred_compare_scan = True
                 qualified = ".".join(filter(None, (self.module, self.owner_class, self.fn.name)))
                 self._assume(f"principal-cred-compare:{qualified}",
                              f"{qualified} matched the non-empty credential to this row's stored secret")
@@ -4577,6 +4601,8 @@ class _FunctionAnalyzer:
                     and self._model_of(actual) and actual.value.id not in self.rows
                     and actual.value.id not in self.creates):
                 role = f"column:{self._model_of(actual)}.{actual.attr}"   # `owner_column=Flow.user_id`
+            elif self.principal_chain and self._origin(actual) == prov.CRED:
+                role = "verified-credential"
             elif self.principal_chain and self._origin(actual) in (prov.SECRET, prov.NONEMPTY_SECRET):
                 role = "nonempty-credential" if self._origin(actual) == prov.NONEMPTY_SECRET else "credential"
             roles.append((name, role))
@@ -4591,7 +4617,10 @@ class _FunctionAnalyzer:
         # A complete shallow summary may still exceed a deeper caller's remaining budget.
         services = {name: binding for name, actual in bound.items()
                     if (binding := self._initialized_service(actual))}
-        cache_key = (qualified, tuple(sorted(roles)), skip_first, seeds, self.principal_chain,
+        cfg = self._config_index()
+        receivers = {name: typ for name, actual in bound.items()
+                     if (typ := cfg.receiver(self._pctx(), actual, self._config_excluded(), self.config_receivers))}
+        cache_key = (qualified, tuple(sorted(receivers.items())), tuple(sorted(roles)), skip_first, seeds, self.principal_chain,
                      tuple(sorted(services.items())))
         caches = (self.index.summary_cache, self.index.depth_truncated_summary_cache,
                   self.index.cycle_truncated_summary_cache)
@@ -4606,6 +4635,7 @@ class _FunctionAnalyzer:
             )
             child.principal_chain = self.principal_chain
             child.bound_services = services
+            child.config_receivers = receivers
             child.owner_class = ref.owner_class
             if ref.owner_class:
                 child.db_vars.update({"self.session", "self.db"})
@@ -4617,6 +4647,8 @@ class _FunctionAnalyzer:
                     child.ep.params.pop(name, None)
                 elif role in ("credential", "nonempty-credential"):
                     child.origins[name] = prov.NONEMPTY_SECRET if role == "nonempty-credential" else prov.SECRET
+                elif role == "verified-credential":
+                    child.origins[name] = prov.CRED
                 elif role == "principal":
                     child.principal = name
                     child.ep.principal_binding = name
@@ -4925,7 +4957,7 @@ class _FunctionAnalyzer:
             for node in [*dep_defaults, *(a.annotation for a in dep_args)] if node is not None)
         if (not as_principal or self.index.auth_boundary == "off") and (as_principal or not typed_resource) and not has_subdependencies:
             free, deps = self.index.purity.function_free_deps(ref.module, ref.node, ref.owner_class)
-            if free:
+            if free and not (self.principal_chain and self.index.auth_boundary != "off"):
                 self._assume_declared(deps)
                 self._note_pure_cycle(ref, line)
                 return  # unable to touch the database (given `deps`, if any)
@@ -5681,7 +5713,8 @@ class _FunctionAnalyzer:
             for value in [*call.args, *(kw.value for kw in call.keywords)]
             for n in ast.walk(value)
         )
-        if ref is not None and (row_arg or not free or statement and self._config_guard_helper(ref)):
+        inspect_auth = self.principal_chain and self.index.auth_boundary != "off"
+        if ref is not None and (inspect_auth or row_arg or not free or statement and self._config_guard_helper(ref)):
             if not self.index.purity._decorators_ok(ref.module, ref.node, ref.owner_class):
                 # A wrapper we cannot read may add effects, swallow the helper's
                 # denials, or not run the body at all: do not model the body as if it

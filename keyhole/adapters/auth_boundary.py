@@ -29,21 +29,47 @@ def request_credential(ctx, purity, call):
                                   "starlette.websockets.WebSocket"})
 
 
-def _request_input(fn, name):
+def scheme_inputs(analyzer, ref):
+    if ref is None or ref.node.decorator_list:
+        return False
+    args = ref.node.args
+    positional = [*args.posonlyargs, *args.args]
+    if len(positional) != 2 or args.kwonlyargs or args.vararg or args.kwarg:
+        return False
+    return not _request_input(ref.node, positional[1].arg, analyzer, ref, scheme=True)
+
+
+def _request_input(fn, name, analyzer, ref, *, scheme=False, seen=frozenset()):
     parents = {child: parent for parent in ast.walk(fn) for child in ast.iter_child_nodes(parent)}
     for node in ast.walk(fn):
         if not isinstance(node, ast.Name) or node.id != name or not isinstance(node.ctx, ast.Load):
             continue
         attr = parents.get(node)
         if not isinstance(attr, ast.Attribute):
+            call = parents.get(attr) if isinstance(attr, ast.keyword) else attr
+            if isinstance(call, ast.Call) and scheme:
+                purity = analyzer.index.purity
+                ctx = purity.ctx_for(ref.module, fn, ref.owner_class)
+                ident = purity.identity(ctx, call.func)
+                child = analyzer.index.functions.get(ident[1]) if ident and ident[0] == "func" else None
+                if (child and not child.node.decorator_list and child.node not in seen
+                        and not child.node.args.vararg and not child.node.args.kwarg
+                        and all(kw.arg for kw in call.keywords)
+                        and not any(isinstance(a, ast.Starred) for a in call.args)):
+                    bound = analyzer._bound_arguments(child.node, call)
+                    formal = next((k for k, value in bound.items() if value is node), None)
+                    if formal and not _request_input(child.node, formal, analyzer, child,
+                                                     scheme=True, seen=seen | {fn}):
+                        continue
             return True
         access = parents.get(attr)
         if attr.attr in {"headers", "query_params", "cookies"}:
-            if isinstance(access, ast.Subscript) and _credential_key(access.slice):
+            container = scheme and attr.attr in {"headers", "cookies"}
+            if isinstance(access, ast.Subscript) and (container or _credential_key(access.slice)):
                 continue
             call = parents.get(access)
             if (isinstance(access, ast.Attribute) and access.attr == "get" and isinstance(call, ast.Call)
-                    and len(call.args) == 1 and not call.keywords and _credential_key(call.args[0])):
+                    and len(call.args) == 1 and not call.keywords and (container or _credential_key(call.args[0]))):
                 continue
         path = (attr.attr == "url" and isinstance(access, ast.Attribute) and access.attr == "path"
                 or attr.attr == "scope" and isinstance(access, ast.Subscript)
@@ -76,18 +102,21 @@ def _params(analyzer, ref, seen, params, reasons):
                or idx.annotation_dependency(ref.module, arg.annotation))
         module = idx.annotation_dependency_module(ref.module, arg.annotation) or ref.module
         if dep:
+            scheme = analyzer._callable_dependency(module, dep, auth_inputs=True)
+            if scheme and scheme[0] in {"ext", "scheme"}:
+                continue
             target = idx.resolve_name(module, dep)
             child = idx.functions.get(target)
             if child:
                 _params(analyzer, child, seen, params, reasons)
                 continue
-            scheme = analyzer._callable_dependency(module, dep)
-            if scheme and scheme[0] == "ext" and scheme[1] in prov.SECURITY_SCHEMES:
-                continue
+
         ctx = idx.purity.module_ctx(ref.module)
         typ = idx.purity.identity(ctx, arg.annotation)
+        if typ and typ[1] in {"fastapi.Response", "starlette.responses.Response", "fastapi.BackgroundTasks"}:
+            continue
         if typ and typ[1] in {"fastapi.Request", "starlette.requests.Request", "fastapi.WebSocket",
-                             "starlette.websockets.WebSocket"} and not _request_input(ref.node, arg.arg):
+                             "starlette.websockets.WebSocket"} and not _request_input(ref.node, arg.arg, analyzer, ref):
             continue
         if isinstance(default, ast.Call) and idx.purity.identity(ctx, default.func) in {
                 ("ext", "fastapi.Header"), ("ext", "fastapi.Cookie")}:
@@ -138,7 +167,8 @@ def build(analyzer, ref, qualified, dep, trusted):
     for effect in dep.effects:
         key = getattr(effect, "_key_origin", None)
         if effect.kind == "read":
-            if key not in (prov.CRED, prov.CONFIG) and not _constant_key(effect.selector):
+            if (key not in (prov.CRED, prov.CONFIG) and not _constant_key(effect.selector)
+                    and not getattr(effect, "_cred_compare_scan", False)):
                 reasons.add(f"{effect.resource}.read lacks an isolated key")
         elif effect.kind == "update" and key == prov.CRED:
             side.add(f"{effect.resource}.{getattr(effect, '_written_field', 'update')}")
@@ -173,7 +203,9 @@ def build(analyzer, ref, qualified, dep, trusted):
                 weak |= analyzer.index.world.get(flag) in {"false", "true"}
 
         reasons.add("return path lacks verified credentials")
-    opaque = any(o.may_have_effects for o in dep.opaque)
+    internal = [o for o in dep.opaque if o.may_have_effects]
+    opaque = any(o.reason in {"protected_sink", "dependency_source_unavailable",
+                              "principal_dependency_unverified", "recursion_or_depth_limit"} for o in internal)
     status = ("REFUSED" if reasons - {"return path lacks verified credentials"} else
               "WEAK" if weak else "REFUSED" if reasons else "OPAQUE" if opaque else
               "OPTIONAL" if optional else "CONDITIONAL" if pins else "ISOLATED")
@@ -183,4 +215,4 @@ def build(analyzer, ref, qualified, dep, trusted):
         reasons.add("policy-listed principal failed structural verification")
     return air.AuthBoundary(qualified, (qualified, *sorted(seen - {qualified})), status,
                             sorted(reasons), sorted(params), sorted(pins), sorted(side),
-                            internal_effects=len(dep.effects), internal_opaques=len(dep.opaque))
+                            internal_effects=len(dep.effects), internal_opaques=len(internal))

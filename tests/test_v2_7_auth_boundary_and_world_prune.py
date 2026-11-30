@@ -221,3 +221,120 @@ def test_endpoint_sentinel_missing_effect():
         row = obs("fixture", gt, "affected", "policy_only", gold, [], None,
                   endpoints=[{"endpoint": "GET /me", "verdict": verdict}])
         assert row["outcome"] == "FN" and row["n_gold_effects"] == 0
+
+
+@pytest.mark.parametrize("token,options,status", [
+    ("token", "", "ISOLATED"),
+    ("query_id", "", "REFUSED"),
+    ("token", ', options={"verify_signature": False}', "REFUSED"),
+])
+def test_claim_keys_across_helpers(tmp_path, token, options, status):
+    extra = "query_id: str, " if token == "query_id" else ""
+    source = f"""
+        import jwt
+        class Auth(SQLModel, table=True):
+            id: int = Field(primary_key=True)
+        class AuthSession(SQLModel, table=True):
+            id: int = Field(primary_key=True)
+        def decode_token(value):
+            claims = jwt.decode(value, "key", algorithms=["HS256"]{options})
+            return claims
+        def get_auth(db, uid):
+            return db.get(Auth, uid)
+        def get_user({extra}token=Depends(scheme), db=Depends(get_db)):
+            decoded = decode_token({token})
+            session_row = db.get(AuthSession, decoded["sid"])
+            return get_auth(db, decoded.get("id", ""))
+    """
+    (result,), idx, _ = scan(tmp_path, dedent(source) + ROUTE.replace("get_active", "get_user"))
+    boundary = idx.auth_boundaries["app.get_user"]
+    assert boundary.status == status, boundary
+    if status == "ISOLATED":
+        assert boundary.internal_effects == 2
+        assert result.verdict == "safe_assumed" and "auth-boundary:app.get_user" in result.provenance
+    else:
+        reads = [e for e in result.endpoint.effects if e.resource in {"Auth", "AuthSession"}]
+        assert len(reads) == 2 and all(getattr(e, "_key_origin", None) != ("cred",) for e in reads)
+
+
+def test_hashed_credential_row_chain(tmp_path):
+    source = """
+        import hashlib
+        class ApiKey(SQLModel, table=True):
+            id: int = Field(primary_key=True)
+            api_key_hash: str
+            user_id: int
+        class SSOUserProfile(SQLModel, table=True):
+            user_id: int = Field(primary_key=True)
+        def hash_api_key(raw):
+            digest = hashlib.sha256(raw.encode())
+            return digest.hexdigest()
+        def get_user(token=Depends(scheme), db=Depends(get_db)):
+            incoming_hash = hash_api_key(token)
+            key = db.exec(select(ApiKey).where(ApiKey.api_key_hash == incoming_hash)).first()
+            user = db.get(User, key.user_id)
+            profile = db.exec(select(SSOUserProfile).where(SSOUserProfile.user_id == user.id)).first()
+            return user
+    """
+    _, idx, _ = scan(tmp_path, dedent(source) + ROUTE.replace("get_active", "get_user"))
+    boundary = idx.auth_boundaries["app.get_user"]
+    assert boundary.status == "ISOLATED" and boundary.internal_effects == 3, boundary
+
+
+def test_unannotated_config_receiver_cache(tmp_path):
+    results, _, _ = scan(tmp_path, """
+        class SettingsService:
+            auth_settings: AuthSettings
+        def check(service):
+            if not service.auth_settings.EXTERNAL_AUTH_ENABLED:
+                return False
+            importlib.import_module("plugin")
+        def provider() -> SettingsService:
+            return SettingsService()
+        @app.get("/configured")
+        def configured(service: SettingsService = Depends(provider)):
+            check(service)
+        @app.get("/input")
+        def raw(service):
+            check(service)
+    """, world={FLAG: "false"})
+    configured, raw = results
+    assert configured.endpoint.world_pruned and not configured.endpoint.opaque
+    assert raw.endpoint.opaque and not raw.endpoint.world_pruned
+
+
+@pytest.mark.parametrize("read,status", [
+    ('req.cookies.get("app_auth")', "ISOLATED"),
+    ('req.query_params.get("user_id")', "REFUSED"),
+    ('req.path_params["id"]', "REFUSED"),
+    ('req.json()', "REFUSED"),
+])
+def test_override_scheme_request_helper(tmp_path, read, status):
+    source = f"""
+        from fastapi.security import OAuth2PasswordBearer
+        def credential(name, req):
+            return {read}
+        class CookieBearer(OAuth2PasswordBearer):
+            async def __call__(self, request: Request):
+                return request.headers.get("Authorization") or credential("cookie", request)
+        bearer = CookieBearer(tokenUrl="/login")
+    """
+    _, idx, _ = scan(tmp_path, dedent(source) + PROVIDER.replace("Depends(scheme)", "Depends(bearer)")
+                     + ROUTE.replace("get_active", "get_user"))
+    assert idx.auth_boundaries["app.get_user"].status == status, idx.auth_boundaries["app.get_user"]
+
+
+@pytest.mark.parametrize("operation,status", [
+    ("fernet.decrypt(token)", "ISOLATED"),
+    ('subprocess.run(["ls"])', "OPAQUE"),
+    ('background_tasks.add_task(callback)', "OPAQUE"),
+    ('aiohttp.ClientSession.request("GET", url)', "OPAQUE"),
+])
+def test_internal_auth_opaque(tmp_path, operation, status):
+    source = "from fastapi import Response, BackgroundTasks\nimport aiohttp, subprocess\n" + PROVIDER.replace(
+        "get_user(token", "get_user(request: Request, response: Response, background_tasks: BackgroundTasks, token"
+    ).replace("    return db", f"    {operation}\n    return db")
+    (result,), idx, _ = scan(tmp_path, source + ROUTE.replace("get_active", "get_user"))
+    boundary = idx.auth_boundaries["app.get_user"]
+    assert boundary.status == status and boundary.internal_opaques > 0, boundary
+    assert (result.verdict == "safe_assumed") == (status == "ISOLATED")
